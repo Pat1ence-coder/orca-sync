@@ -43,7 +43,8 @@ export function resolveOrcaUserDataPath(env = process.env, platform = process.pl
   const candidates = [
     join(configHome, 'Orca'),
     join(configHome, 'orca'),
-    // Headless orcad / Remote Orca Server on Linux stores its profile root directly in ~/.orca.
+    // Headless orcad uses $XDG_DATA_HOME/Orca when set, otherwise ~/.orca.
+    ...(env.XDG_DATA_HOME?.trim() ? [join(env.XDG_DATA_HOME.trim(), 'Orca')] : []),
     join(home, '.orca')
   ]
   for (const dir of candidates) {
@@ -66,7 +67,7 @@ export function resolveOrcaBotsRoot(userDataPath, env = process.env, platform = 
     join(appData, 'orca'),
     join(appData, 'orca-dev'),
     join(home, '.orca'),
-    ...(env.XDG_DATA_HOME ? [join(env.XDG_DATA_HOME, 'Orca')] : [])
+    ...(env.XDG_DATA_HOME?.trim() ? [join(env.XDG_DATA_HOME.trim(), 'Orca')] : [])
   ].map(normalizeComparable)
 
   const machineDataRoot =
@@ -106,6 +107,56 @@ export function resolveOrcaPaths(options = {}) {
   return { userDataPath, profileId, profileDir, dbPath, botsRoot }
 }
 
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false
+  }
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+/**
+ * Checks whether an Orca Desktop or headless orcad process is currently alive for this userDataPath.
+ * Reads orcad.lock (remote orcad) and orca-runtime.json (Desktop & orcad).
+ */
+export function detectRunningOrca(userDataPath) {
+  const orcadLockPath = join(userDataPath, 'orcad.lock')
+  if (existsSync(orcadLockPath)) {
+    try {
+      const lock = JSON.parse(readFileSync(orcadLockPath, 'utf8'))
+      if (Number.isInteger(lock?.pid) && isPidAlive(lock.pid)) {
+        return { running: true, kind: 'orcad', pid: lock.pid, source: orcadLockPath }
+      }
+    } catch {
+      // Ignore corrupt lockfile and fall through to runtime metadata.
+    }
+  }
+
+  const runtimePath = join(userDataPath, 'orca-runtime.json')
+  if (existsSync(runtimePath)) {
+    try {
+      const runtime = JSON.parse(readFileSync(runtimePath, 'utf8'))
+      if (Number.isInteger(runtime?.pid) && isPidAlive(runtime.pid)) {
+        const isOrcad = existsSync(orcadLockPath)
+        return {
+          running: true,
+          kind: isOrcad ? 'orcad' : 'desktop',
+          pid: runtime.pid,
+          source: runtimePath
+        }
+      }
+    } catch {
+      // Ignore unreadable runtime metadata.
+    }
+  }
+
+  return { running: false, kind: null, pid: null, source: null }
+}
+
 export function hashPayload(payload) {
   return createHash('sha256').update(payload, 'utf8').digest('hex')
 }
@@ -113,7 +164,7 @@ export function hashPayload(payload) {
 function loadDatabaseSync() {
   const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('node:sqlite') : null
   if (!mod || typeof mod.DatabaseSync !== 'function') {
-    throw new Error('node:sqlite is unavailable (requires Node 22.5+ / Orca Desktop Electron 45 runtime)')
+    throw new Error('node:sqlite is unavailable (requires Node 22.5+ / Orca Node 24 runtime)')
   }
   return mod.DatabaseSync
 }
@@ -221,7 +272,7 @@ export function readProfileSnapshot(dbPath, domains, driver = nodeSqliteDriver) 
 /** Computes a timestamped backup directory path for profile-state.db before offline mutations. */
 export function backupProfileDatabase(dbPath, profileDir) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const backupDir = join(profileDir, 'backups', `profile-sync-${stamp}`)
+  const backupDir = join(profileDir, 'backups', `orca-migrate-${stamp}`)
   const backupDb = join(backupDir, basename(dbPath))
   return { backupDir, backupDb }
 }

@@ -4,16 +4,18 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, write
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { resolveOrcaPaths } from './orca-store.mjs'
-import { isPidAlive, resolveRelaunchTarget } from './offline-apply.mjs'
+import { isPidAlive, resolveOrcaPaths } from '../skills/orca-migrate/scripts/orca-store.mjs'
 import {
   buildExportGitCommands,
   buildPullGitCommands,
   expandLocalPath,
-  exportBotsToFolder,
-  inspectBackupFolder,
-  listLocalBots
-} from './sync-core.mjs'
+  exportBotTemplate,
+  inspectTemplatesFolder,
+  listLocalBots,
+  VALID_BOT_FOLDER,
+  validateBotTemplate
+} from '../skills/orca-migrate/scripts/template-core.mjs'
+import { resolveRelaunchTarget } from './offline-apply.mjs'
 
 const WORKER_DIR = dirname(fileURLToPath(import.meta.url))
 const SYNC_HOME = join(homedir(), '.orca-profile-sync')
@@ -76,13 +78,13 @@ async function buildOverview(orca) {
   const hasGitDir = existsSync(join(config.localRepoPath, '.git'))
   const relaunch = resolveRelaunchTarget(process.execPath, process.env, process.platform)
 
-  const inspected = inspectBackupFolder(
+  const inspected = inspectTemplatesFolder(
     config.localRepoPath,
     localBots.map((b) => b.folder)
   )
 
   let pullCommands = ''
-  let backupError = inspected.error
+  let templatesError = inspected.error
   try {
     pullCommands = buildPullGitCommands({
       repoDir: config.localRepoPath,
@@ -91,8 +93,8 @@ async function buildOverview(orca) {
       hasGitDir
     })
   } catch (error) {
-    backupError = backupError
-      ? `${backupError}；${error instanceof Error ? error.message : String(error)}`
+    templatesError = templatesError
+      ? `${templatesError}；${error instanceof Error ? error.message : String(error)}`
       : error instanceof Error
         ? error.message
         : String(error)
@@ -111,45 +113,57 @@ async function buildOverview(orca) {
     canAutoRestart: relaunch !== null,
     localBots,
     pullCommands,
-    backupManifest: inspected.manifest,
-    backupError,
+    templates: inspected.templates,
+    templatesError,
     lastApply: readLastReceipt()
   }
 }
 
 /** @type {import('orca/worker').Activate} */
 export default async function activate(orca) {
-  async function handleExport(input = {}) {
+  async function handleExportTemplate(input = {}) {
     const paths = resolveOrcaPaths()
     const config = await readPluginConfig(orca)
     const repoDir = config.localRepoPath
+    const botFolder = String(input?.botFolder ?? '').trim()
+    const slug = String(input?.slug ?? botFolder).trim()
+    if (!VALID_BOT_FOLDER.test(slug)) {
+      throw new Error(`模板标识不合法："${slug}"（仅支持小写字母、数字和连字符）`)
+    }
 
-    const result = exportBotsToFolder(paths, repoDir, {
-      includeMemory: input.includeMemory !== false,
-      includeAutomations: input.includeAutomations !== false,
-      botFolders: Array.isArray(input.botFolders) ? input.botFolders : []
+    const templateDir = join(repoDir, 'bots', slug)
+    const result = exportBotTemplate(paths, botFolder, templateDir, {
+      slug,
+      description: input?.description ?? '',
+      withMemorySeed: Boolean(input?.withMemorySeed)
     })
 
     const gitCommands = buildExportGitCommands({
       repoDir,
       repoUrl: config.repoUrl,
       branch: config.branch,
-      commitMessage: input.commitMessage ?? ''
+      commitMessage: input?.commitMessage ?? `Add ${slug} Orca Bot template`
     })
 
-    const level = result.skippedFiles.length > 0 ? 'warning' : 'success'
-    const message =
-      result.skippedFiles.length > 0
-        ? `已导出 ${result.exportedBots.length} 个 Bot 到 ${repoDir}（跳过 ${result.skippedFiles.length} 个敏感/受限项），请在终端执行下方 Git 命令。`
-        : `已导出 ${result.exportedBots.length} 个 Bot 到 ${repoDir}，请在终端执行下方 Git 命令提交推送。`
+    const notes = []
+    if (result.skippedFiles.length > 0) {
+      notes.push(`跳过 ${result.skippedFiles.length} 个敏感/受限项`)
+    }
+    if (result.hardcodedPaths.length > 0) {
+      notes.push(`发现 ${result.hardcodedPaths.length} 处硬编码路径`)
+    }
+    const level = notes.length > 0 ? 'warning' : 'success'
+    const message = `已导出模板 ${slug} 到 ${templateDir}${notes.length > 0 ? `（${notes.join('，')}）` : ''}，请在终端执行下方 Git 命令。`
     orca.panels.post('sync.status', { level, message })
-    await notify(orca, 'Orca Bot Sync', message)
+    await notify(orca, 'Orca Bot Templates', message)
 
     return {
       repoDir,
-      exportedBots: result.exportedBots,
-      exportedAutomations: result.exportedAutomations,
+      slug,
+      templateDir,
+      hasMemorySeed: result.hasMemorySeed,
       skippedFiles: result.skippedFiles,
+      hardcodedPaths: result.hardcodedPaths,
       gitCommands,
       message
     }
@@ -168,29 +182,43 @@ export default async function activate(orca) {
     return overview
   })
 
-  orca.panels.handle('sync.export', async (input) => handleExport(input))
+  orca.panels.handle('sync.exportTemplate', async (input) => handleExportTemplate(input))
 
-  orca.panels.handle('sync.apply', async (input) => {
+  orca.panels.handle('sync.instantiateTemplate', async (input) => {
     const activePid = checkActiveApplyLock()
     if (activePid !== null) {
-      throw new Error(`已有离线恢复任务正在等待执行（PID ${activePid}），请勿重复触发。`)
+      throw new Error(`已有离线创建任务正在等待执行（PID ${activePid}），请勿重复触发。`)
     }
 
     const paths = resolveOrcaPaths()
     const config = await readPluginConfig(orca)
-    const repoDir = config.localRepoPath
-    if (!existsSync(join(repoDir, 'manifest.json'))) {
-      throw new Error(`未在 ${repoDir} 找到备份 manifest.json，请先在终端执行 Git 拉取命令后再扫描。`)
+    const slug = String(input?.slug ?? '').trim()
+    if (!VALID_BOT_FOLDER.test(slug)) {
+      throw new Error(`模板标识不合法："${slug}"`)
+    }
+    const templateDir = join(config.localRepoPath, 'bots', slug)
+    const vars = input?.vars && typeof input.vars === 'object' ? input.vars : {}
+    const includeMemorySeed = Boolean(input?.includeMemorySeed)
+
+    // Pre-validate template & required variables BEFORE asking Orca to quit.
+    const check = validateBotTemplate(templateDir, { vars, includeMemorySeed })
+    if (!check.ok) {
+      throw new Error(`模板校验未通过：${check.errors.join('；')}`)
+    }
+
+    const targetFolder = input?.targetFolder?.trim() || undefined
+    if (targetFolder && !VALID_BOT_FOLDER.test(targetFolder)) {
+      throw new Error(`目标目录名不合法："${targetFolder}"（仅支持小写字母、数字和连字符）`)
     }
 
     const relaunch = resolveRelaunchTarget(process.execPath, process.env, process.platform)
     const requestedAutoRestart = input?.autoRestart ?? config.autoRestartOnApply
     if (requestedAutoRestart && relaunch === null) {
-      throw new Error('当前为无头 Runtime（如远程 orcad），不支持自动重启桌面客户端；请关闭「自动退出并重启」后手动停止服务触发恢复。')
+      throw new Error('当前为无头 Runtime，不支持自动重启桌面客户端；请关闭自动重启，或在远端使用 orca-migrate Agent Skill。')
     }
     const autoRestart = Boolean(requestedAutoRestart && relaunch !== null)
 
-    const planPath = join(tmpdir(), `orca-bot-sync-plan-${randomUUID()}.json`)
+    const planPath = join(tmpdir(), `orca-bot-template-plan-${randomUUID()}.json`)
     const plan = {
       orcaPid: process.ppid,
       platform: process.platform,
@@ -201,10 +229,13 @@ export default async function activate(orca) {
       autoRelaunch: autoRestart,
       lockPath: APPLY_LOCK_PATH,
       paths,
-      repoDir,
-      receiptPath: RECEIPT_PATH,
+      templateDir,
+      vars,
+      targetFolder,
+      targetName: input?.targetName?.trim() || undefined,
+      includeMemorySeed,
       restoreAutomations: Boolean(input?.restoreAutomations),
-      botFolders: Array.isArray(input?.botFolders) ? input.botFolders : []
+      receiptPath: RECEIPT_PATH
     }
     writeFileSync(planPath, JSON.stringify(plan, null, 2), 'utf8')
 
@@ -231,27 +262,34 @@ export default async function activate(orca) {
     }
 
     const message = autoRestart
-      ? '离线恢复已就绪：Orca 即将安全退出、备份原库并自动重启…'
-      : '离线恢复已待命（有效期 10 分钟）：请手动退出 Orca，脚本会在退出后自动备份并恢复 Bots。'
+      ? '离线创建已就绪：Orca 即将安全退出、备份原库并自动重启…'
+      : '离线创建已待命（有效期 10 分钟）：请手动退出 Orca，脚本会在退出后自动备份并创建 Bot。'
     orca.panels.post('sync.status', { level: 'info', message })
     return { armed: true, logPath: APPLY_LOG_PATH, planPath, message }
   })
 
-  orca.commands.register('exportNow', async () => {
+  orca.commands.register('scanTemplates', async () => {
     const overview = await buildOverview(orca)
-    return handleExport({
-      includeMemory: true,
-      includeAutomations: true,
-      botFolders: overview.localBots.map((b) => b.folder)
-    })
+    const msg =
+      overview.templates.length > 0
+        ? `发现 ${overview.templates.length} 个本地 Bot 模板`
+        : overview.templatesError || '本地模板目录尚无模板，请先拉取私有仓库'
+    await notify(orca, 'Orca Bot Templates', msg)
+    return overview
   })
 
-  orca.commands.register('scanBackup', async () => {
+  orca.commands.register('exportAllTemplates', async () => {
     const overview = await buildOverview(orca)
-    const msg = overview.backupManifest
-      ? `发现本地备份：${overview.backupManifest.bots.length} 个 Bot`
-      : overview.backupError || '本地同步目录尚无备份，请先在终端拉取仓库'
-    await notify(orca, 'Orca Bot Sync', msg)
-    return overview
+    const results = []
+    for (const bot of overview.localBots) {
+      results.push(
+        await handleExportTemplate({
+          botFolder: bot.folder,
+          slug: bot.folder,
+          withMemorySeed: false
+        })
+      )
+    }
+    return results
   })
 }

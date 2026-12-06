@@ -1,67 +1,143 @@
-# orca-sync (`pat1ence-coder.profile-bot-sync`)
+# Orca Sync
 
-An Orca Desktop plugin (Manifest v2, `trusted-worker`, zero external dependencies) that exports and restores **Orca Bots** (`SOUL.md`, `skills/`, `MEMORY.md` / `memory/`, `avatar.png`, HTTP MCP tools, model/agent launch options, and paused recurring schedules) through a local Git sync folder.
+Private Git-backed **Bot Templates & Migration Toolkit** for [Orca](https://orca.dev/), built around a single zero-dependency core with two entry points:
 
-Aligned with Orca's official `bot-package`, `bot-text-scan`, and `bot-older-build-support` contracts:
+1. **Orca Bot Templates Panel (Desktop Plugin)**: Browse your private Git Bot template cards directly inside Orca's sidebar, fill template variables, instantiate one or multiple Bots from a template, and export pure template skeletons with copy-ready `git` commands.
+2. **Self-Contained Agent Skill (`skills/orca-migrate`)**: Works on both local Desktop hosts and headless remote SSH `orcad` servers. An Agent drives semantic templatization (parameterizing hardcoded paths, distilling optional `memory-seed/`), target environment checks, safe offline instantiation, and an **opt-in experimental** Orca global settings merge.
 
-- **Bot-only**: never touches your Orca global settings, repositories, or worktrees.
-- **All 25 Bot agents supported**: reads and writes both `bots` (legacy 7) and `botsNewerAgents` (remaining 18) with exact `botOrder` invariants.
-- **No background Git execution**: exports/reads clean files in your local sync folder and generates safely quoted `git` commands (POSIX & PowerShell) for you to review and run in your terminal.
-- **Safe offline apply**: waits for Orca to exit cleanly, backs up `profile-state.db`, pre-validates bundles with filesystem rollback on failure, updates Bot domains atomically, and relaunches Orca (even if an apply error occurs after quit, so the error receipt is visible immediately).
+> **Design principles**:
+> - **Pure template by default + optional `memory-seed/`**: Reusable blueprints stay machine-agnostic; distilled personal knowledge is opt-in.
+> - **Never executes `git` automatically**: Always writes local files and prints copyable `git` commands.
+> - **Never lets an Agent hand-edit `profile-state.db`**: All SQLite reads (WAL MVCC snapshots) and offline writes (timestamped DB backup, SHA-256 `content_hash`, atomic transaction + rollback) go through the shared deterministic core.
+> - **Experimental global settings require explicit confirmation**: General Orca settings migration is off by default and gated behind `--experimental-settings` plus user confirmation.
 
-## Features
+---
 
-- **Clean Bot Export**
-  - Reads `profile-state.db` atomically via SQLite WAL MVCC read transactions (never locks live Orca writes).
-  - Exports portable metadata (`name`, `folder`, `agent`, `launch`, `permissionMode`, `avatar`, `avatarColor`, `avatarOutfit`, `notifications`, `sidebarOrder`), `SOUL.md`, `skills/**`, optional `MEMORY.md` & `memory/**`, `avatar.png`, sanitized HTTP MCP tools from `.orca/bot-tools.json` (credentials/query/headers stripped; command MCP tools excluded), and recurring `rrule` schedules (always restored with `enabled: false`; one-shot waits and connector event triggers excluded).
-  - Strips all machine/account-specific fields (Slack/Linear/GitHub connectors, members, project bindings, chat session IDs).
-  - Scans text using Orca's `bot-text-scan` rules (API keys, GitHub/Slack/AWS/Google/Tavily tokens, JWTs, PEM private keys, `Bearer` headers, secret assignment lines, embedded URL credentials) and skips symlinks, files > 2 MB, and `.env*` / `.pem` / `.key` / `credentials.json` / `auth.json`.
-- **Safe Offline Apply & Update**
-  - Spawns a detached helper (`worker/offline-apply.mjs`) with an active-PID lockfile (`~/.orca-profile-sync/apply.lock`) using Orca's Node 24 runtime (`ELECTRON_RUN_AS_NODE=1` + built-in `node:sqlite`).
-  - Pre-validates all selected `meta.json` bundles before mutating disk; rolls back Bot homes if any step or DB write fails.
-  - On update: cleans stale `skills/`, clears removed `avatar.png` and cleared optional fields, syncs `folderWorkspace.name`, preserves local `members` and existing local HTTP MCP credentials, and deduplicates schedules.
-
-## Sync Folder Layout
-
-Default path: `~/.orca-profile-sync/repo` (supports `~/` expansion; configurable in the **仓库** tab).
+## Repository Layout
 
 ```text
-~/.orca-profile-sync/repo/
-├── manifest.json          # Format v2, export timestamp, source OS/host, schemaVersion
-└── bots/
-    └── <bot-folder>/
-        ├── meta.json      # Sanitized Bot record + HTTP tools + recurring schedules
-        ├── avatar.png     # Optional custom uploaded avatar
-        └── files/
-            ├── SOUL.md
-            ├── MEMORY.md
-            ├── memory/*.md
-            └── skills/**
+orca-sync/
+├── orca-plugin.json                        # Orca Desktop Plugin Manifest v2 (Bot Templates panel)
+├── tsconfig.json
+├── src/
+│   ├── protocol.ts                         # Typed Panel <-> Worker RPC contract
+│   └── panel.tsx                           # Native Orca components UI (Templates / Export / Repo)
+├── worker/
+│   ├── main.mjs                            # Desktop plugin worker (reuses shared core below)
+│   └── offline-apply.mjs                   # Detached quit -> backup -> apply -> relaunch helper
+├── skills/
+│   └── orca-migrate/                       # Self-contained Agent Skill (Desktop + remote SSH orcad)
+│       ├── SKILL.md                        # Agent workflow & safety protocol
+│       ├── references/template-spec.md     # Bot Template v3 & experimental settings specification
+│       └── scripts/
+│           ├── orca-bot-sync               # POSIX wrapper (auto-uses Node >= 22.5 or Orca Node 24)
+│           ├── cli.mjs                     # Deterministic CLI (status/list/export/validate/apply/settings)
+│           ├── orca-store.mjs              # Cross-platform paths, live Orca/orcad check, SQLite I/O
+│           ├── template-core.mjs           # Template v3 export, validation, {{var}} rendering & rollback
+│           └── settings-core.mjs           # [Experimental] Curated portable global settings merge
+└── tests/
+    └── run-tests.mjs                       # End-to-end & invariant regression suite
 ```
 
-## Install & Load in Orca
+---
 
-No build step or `npm install` is required.
+## Private Git Template Repository Format
+
+Each Bot template lives in its own self-contained folder under `bots/<slug>/` so multiple machines (Desktop + remote servers) can share one repository without manifest merge conflicts:
+
+```text
+<your-private-repo>/
+├── bots/
+│   └── <template-slug>/
+│       ├── template.json       # Bot metadata, variables[], requirements, HTTP MCP tools, schedules
+│       ├── avatar.png          # Optional custom avatar
+│       ├── files/              # Pure template: SOUL.md + skills/** (supports {{var_name}})
+│       └── memory-seed/        # Optional distilled portable memory: MEMORY.md + memory/**
+└── settings/                   # Optional (EXPERIMENTAL)
+    └── orca-settings.json      # Curated portable Orca global settings
+```
+
+### Aligned with Orca Contracts
+- **Bot domains**: Respects Orca's `bots` (legacy 7 agents) vs `botsNewerAgents` + `botOrder` split, and omits `firstRun` (`BotSchema` accepts only `true` or omitted).
+- **Security**: Enforces Orca `bot-text-scan` secret rules, symlink blocking, 2 MB file size limits, HTTP-only MCP URL sanitization, and paused-by-default recurring `rrule` `Automation` records.
+- **No host junk**: Never exports `repos`, `worktreeMeta`, `sshTargets`, chat transcripts, connectors (Slack/Linear/GitHub/Google), CLI logins, or local command MCP servers.
+
+---
+
+## Usage
+
+### Mode 1: Orca Desktop Panel ("Bot Templates")
+
+Validate and load the plugin into Orca Desktop:
 
 ```bash
-# macOS / Windows (or inside an Orca terminal):
-git clone https://github.com/Pat1ence-coder/orca-sync.git
-cd orca-sync
+orca plugin validate .
 orca plugin dev load .
-
-# Linux outside an Orca terminal:
-orca-ide plugin dev load .
+# Approve the printed fingerprint:
+orca plugin dev load . --approve <fingerprint>
 ```
 
-Approve the `trusted-worker` prompt in Orca, then open the **Bot Sync** sidebar panel.
+Open the **Bot Templates** sidebar panel in Orca:
+- **模板库**: Pull your private template repo, scan templates, fill declared template variables, optionally override folder/name (multi-instance) or enable `memory-seed`, and click **从模板创建 Bot**.
+- **存为模板**: Pick a local Bot, export a pure template skeleton (or include `memory-seed`), review any secret or hardcoded-path warnings, and run the generated `git` commands.
+- **仓库**: Configure your private Git repository URL, branch, and local directory (`~/` supported).
 
-## Run Tests
+### Mode 2: Agent Skill & Headless CLI (Local + Remote SSH `orcad`)
+
+Install the self-contained skill (`skills/orca-migrate/`) into your agent's skills directory (e.g. `~/.agents/skills/orca-migrate` or `.agents/skills/orca-migrate`), or invoke the CLI directly on any macOS / Linux / remote SSH `orcad` host:
 
 ```bash
-# Runs with native node:sqlite on Node 22.5+/24 (or Python sqlite3 fallback on Node 18/20):
-node tests/run-tests.mjs
+# 1. Inspect host paths & check whether Orca / orcad is running
+./skills/orca-migrate/scripts/orca-bot-sync status --json
+
+# 2. List local Bots (safe while Orca / orcad is running via WAL MVCC)
+./skills/orca-migrate/scripts/orca-bot-sync list --json
+
+# 3. Export a pure Bot template skeleton (+ optional --with-memory-seed)
+./skills/orca-migrate/scripts/orca-bot-sync export my-bot \
+  --out ~/.orca-profile-sync/repo/bots/my-bot --json
+
+# 4. Validate template before commit or apply
+./skills/orca-migrate/scripts/orca-bot-sync validate \
+  ~/.orca-profile-sync/repo/bots/my-bot --json
+
+# 5. Dry-run instantiation on a new machine (supports multi-instance --folder / --name)
+./skills/orca-migrate/scripts/orca-bot-sync apply \
+  ~/.orca-profile-sync/repo/bots/my-bot \
+  --vars /tmp/vars.json --dry-run --json
+
+# 6. Offline apply (on remote SSH hosts: disconnect Desktop SSH first, then pass --stop-orcad)
+./skills/orca-migrate/scripts/orca-bot-sync apply \
+  ~/.orca-profile-sync/repo/bots/my-bot \
+  --vars /tmp/vars.json --stop-orcad --json
 ```
 
-## License
+> On remote Linux servers where system `node` is older than 22.5 (or absent), `orca-bot-sync` automatically locates and executes Orca's bundled Node 24 runtime (`~/.orca-remote/runtimes/node-*/bin/node`). On Windows, run `node skills/orca-migrate/scripts/cli.mjs ...`.
 
-[Apache-2.0](LICENSE)
+### Experimental: Orca Global Settings Migration
+
+Off by default and gated behind `--experimental-settings` (and explicit user confirmation in `SKILL.md`). Exports only 6 curated portable categories (`agent`, `appearance`, `editor`, `terminal`, `git`, `notifications`), blocks host paths / managed accounts / tokens / internal migration flags, and merges non-destructively onto the target host's `settings`:
+
+```bash
+# Export (online read-only)
+./skills/orca-migrate/scripts/orca-bot-sync export-settings \
+  --out ~/.orca-profile-sync/repo/settings/orca-settings.json \
+  --experimental-settings --json
+
+# Preview merge on a remote headless host (e.g. only agent + git preferences)
+./skills/orca-migrate/scripts/orca-bot-sync apply-settings \
+  ~/.orca-profile-sync/repo/settings/orca-settings.json \
+  --experimental-settings --categories agent,git --dry-run --json
+```
+
+---
+
+## Testing
+
+Runs natively on Node 22.5+ (`node:sqlite`), or falls back to Python `sqlite3` when invoked on older Node versions:
+
+```bash
+node tests/run-tests.mjs
+# Or with Orca's bundled Node 24 runtime:
+~/.orca-remote/runtimes/node-*/bin/node tests/run-tests.mjs
+```

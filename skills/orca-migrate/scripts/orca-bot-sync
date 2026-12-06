@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Selects a Node >= 22.5 binary (required for built-in node:sqlite),
+# automatically falling back to Orca's bundled Node 24 runtime on remote SSH servers.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+node_supports_sqlite() {
+  local bin="$1"
+  [ -x "$bin" ] || return 1
+  "$bin" -e "const m = process.getBuiltinModule?.('node:sqlite'); process.exit(m?.DatabaseSync ? 0 : 1)" >/dev/null 2>&1
+}
+
+find_node() {
+  if [ -n "${ORCA_SYNC_NODE:-}" ] && node_supports_sqlite "$ORCA_SYNC_NODE"; then
+    printf '%s\n' "$ORCA_SYNC_NODE"
+    return 0
+  fi
+
+  if command -v node >/dev/null 2>&1; then
+    local sys_node
+    sys_node="$(command -v node)"
+    if node_supports_sqlite "$sys_node"; then
+      printf '%s\n' "$sys_node"
+      return 0
+    fi
+  fi
+
+  local remote_root="${HOME}/.orca-remote"
+  local active_json="${remote_root}/orcad-active.json"
+  if [ -f "$active_json" ]; then
+    local active_ver
+    active_ver="$(sed -n 's/.*"active"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$active_json" | head -n 1)"
+    if [ -n "$active_ver" ] && [ -f "${remote_root}/orcad-${active_ver}/.runtime-node" ]; then
+      local runtime_hash
+      runtime_hash="$(tr -d '[:space:]' < "${remote_root}/orcad-${active_ver}/.runtime-node")"
+      local active_node="${remote_root}/runtimes/node-${runtime_hash}/bin/node"
+      if node_supports_sqlite "$active_node"; then
+        printf '%s\n' "$active_node"
+        return 0
+      fi
+    fi
+  fi
+
+  if [ -d "${remote_root}/runtimes" ]; then
+    local candidate
+    for candidate in "${remote_root}"/runtimes/node-*/bin/node; do
+      if node_supports_sqlite "$candidate"; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    done
+  fi
+
+  return 1
+}
+
+NODE_BIN="$(find_node || true)"
+if [ -z "$NODE_BIN" ]; then
+  echo "Error: Could not find Node.js >= 22.5 with built-in node:sqlite (checked PATH and ~/.orca-remote/runtimes)." >&2
+  echo "Install Node 22.5+ or set ORCA_SYNC_NODE=/path/to/node." >&2
+  exit 1
+fi
+
+exec "$NODE_BIN" "${SCRIPT_DIR}/cli.mjs" "$@"

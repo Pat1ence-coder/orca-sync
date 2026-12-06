@@ -2,7 +2,8 @@ import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { applyBotPlanToProfile } from './sync-core.mjs'
+import { isPidAlive } from '../skills/orca-migrate/scripts/orca-store.mjs'
+import { applyBotTemplateToProfile } from '../skills/orca-migrate/scripts/template-core.mjs'
 
 const DEFAULT_AUTO_QUIT_TIMEOUT_MS = 60_000
 const POLL_INTERVAL_MS = 300
@@ -12,17 +13,7 @@ function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
 }
 
-export function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false
-  }
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return error?.code === 'EPERM'
-  }
-}
+export { isPidAlive }
 
 /**
  * Resolves the GUI relaunch command from the Electron worker's execPath & env.
@@ -72,7 +63,7 @@ function relaunchOrca(relaunch) {
     env: cleanEnv
   })
   child.unref()
-  console.log(`[orca-bot-sync] Relaunched Orca via ${relaunch.command}`)
+  console.log(`[orca-bot-templates] Relaunched Orca via ${relaunch.command}`)
 }
 
 function writeReceipt(receiptPath, receipt) {
@@ -92,11 +83,11 @@ export async function runOfflineApply(planPath, options = {}) {
     }
 
     if (plan.autoQuit && plan.orcaPid) {
-      console.log(`[orca-bot-sync] Requesting graceful quit for Orca PID ${plan.orcaPid}`)
+      console.log(`[orca-bot-templates] Requesting graceful quit for Orca PID ${plan.orcaPid}`)
       try {
         requestGracefulQuit(plan.orcaPid, plan.platform)
       } catch (error) {
-        console.warn(`[orca-bot-sync] Quit signal note: ${error.message}`)
+        console.warn(`[orca-bot-templates] Quit signal note: ${error.message}`)
       }
     }
 
@@ -116,26 +107,40 @@ export async function runOfflineApply(planPath, options = {}) {
       }
     }
 
-    console.log(`[orca-bot-sync] Applying Bot sync plan to ${plan.paths.dbPath}`)
-    const result = applyBotPlanToProfile(plan.paths, plan.repoDir, plan, options.driver)
+    console.log(`[orca-bot-templates] Instantiating template ${plan.templateDir} into ${plan.paths.dbPath}`)
+    const result = applyBotTemplateToProfile(
+      plan.paths,
+      plan.templateDir,
+      {
+        vars: plan.vars ?? {},
+        targetFolder: plan.targetFolder,
+        targetName: plan.targetName,
+        targetAgent: plan.targetAgent,
+        includeMemorySeed: Boolean(plan.includeMemorySeed),
+        restoreAutomations: Boolean(plan.restoreAutomations)
+      },
+      options.driver
+    )
 
-    const summaryParts = []
-    if (result.restoredBots.length > 0) {
-      summaryParts.push(`${result.restoredBots.length} bot(s) restored`)
+    const extras = []
+    if (result.injectedMemorySeed) {
+      extras.push('memory-seed injected')
     }
     if (result.restoredAutomations > 0) {
-      summaryParts.push(`${result.restoredAutomations} schedule(s) added (paused)`)
+      extras.push(`${result.restoredAutomations} schedule(s) added (paused)`)
     }
     const receipt = {
       status: 'success',
       timestamp: new Date().toISOString(),
-      message: summaryParts.length > 0 ? `Applied: ${summaryParts.join(', ')}.` : 'No Bots changed.',
+      message: `${result.action === 'update' ? 'Updated' : 'Created'} Bot "${result.name}" (${result.folder})${extras.length > 0 ? `: ${extras.join(', ')}` : ''}.`,
       ...(result.backupPath ? { backupPath: result.backupPath } : {}),
-      restoredBots: result.restoredBots,
+      folder: result.folder,
+      name: result.name,
+      injectedMemorySeed: result.injectedMemorySeed,
       restoredAutomations: result.restoredAutomations
     }
     writeReceipt(plan.receiptPath, receipt)
-    console.log(`[orca-bot-sync] ${receipt.message}${result.backupPath ? ` Backup: ${result.backupPath}` : ''}`)
+    console.log(`[orca-bot-templates] ${receipt.message}${result.backupPath ? ` Backup: ${result.backupPath}` : ''}`)
 
     if (plan.autoRelaunch && plan.relaunch?.command) {
       relaunchOrca(plan.relaunch)
@@ -150,13 +155,13 @@ export async function runOfflineApply(planPath, options = {}) {
     if (plan.receiptPath) {
       writeReceipt(plan.receiptPath, receipt)
     }
-    console.error(`[orca-bot-sync] Offline apply failed: ${receipt.message}`)
+    console.error(`[orca-bot-templates] Offline apply failed: ${receipt.message}`)
     // Relaunch Orca if we already quit it so the user immediately sees the error receipt in the panel.
     if (didQuit && plan.autoRelaunch && plan.relaunch?.command) {
       try {
         relaunchOrca(plan.relaunch)
       } catch (relaunchError) {
-        console.error(`[orca-bot-sync] Failed to relaunch Orca after error: ${relaunchError.message}`)
+        console.error(`[orca-bot-templates] Failed to relaunch Orca after error: ${relaunchError.message}`)
       }
     }
     throw error

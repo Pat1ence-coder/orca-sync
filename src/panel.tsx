@@ -4,7 +4,6 @@ import {
   Badge,
   Box,
   Button,
-  Checkbox,
   CodeView,
   Collapsible,
   Field,
@@ -21,42 +20,54 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { SecretFinding, SyncOverview } from './protocol'
+import type {
+  BotTemplateSummary,
+  HardcodedPathFinding,
+  SkippedFinding,
+  SyncOverview
+} from './protocol'
 
-const activeTab = atom('sync.tab', 'export', { persist: 'plugin' })
+const activeTab = atom('sync.tab', 'templates', { persist: 'plugin' })
 const overview = atom<SyncOverview | null>(null)
 const busy = atom(false)
 const banner = atom<{ level: 'info' | 'success' | 'warning' | 'danger'; message: string } | null>(null)
-const skippedFiles = atom<SecretFinding[]>([])
-const exportCommands = atom<string>('')
 
-// Export selections
-const includeMemory = atom(true)
-const includeAutomations = atom(true)
-const commitMessage = atom('')
-const selectedLocalBots = atom<string[]>([])
-const localBotsInitialized = atom(false)
-
-// Restore selections
+// Template instantiation state
+const selectedSlug = atom<string>('')
+const varDrafts = atom<Record<string, string>>({})
+const targetFolderDraft = atom('')
+const targetNameDraft = atom('')
+const includeMemorySeed = atom(false)
 const restoreAutomations = atom(true)
 const autoRestart = atom(true)
 const autoRestartInitialized = atom(false)
-const selectedRemoteBots = atom<string[]>([])
-const remoteBotsInitialized = atom(false)
+
+// Export-as-template state
+const exportBotFolder = atom('')
+const exportSlugDraft = atom('')
+const exportDescDraft = atom('')
+const exportWithMemorySeed = atom(false)
+const commitMessage = atom('')
+const skippedFiles = atom<SkippedFinding[]>([])
+const hardcodedPaths = atom<HardcodedPathFinding[]>([])
+const exportCommands = atom('')
 
 // Repo settings form
 const repoUrlDraft = atom('')
 const branchDraft = atom('main')
 const localRepoPathDraft = atom('')
 
-function toggleInList(list: string[], value: string, checked: boolean): string[] {
-  const next = new Set(list)
-  if (checked) {
-    next.add(value)
-  } else {
-    next.delete(value)
+function selectTemplate(tpl: BotTemplateSummary): void {
+  set(selectedSlug, tpl.slug)
+  set(targetFolderDraft, tpl.defaultFolder)
+  set(targetNameDraft, tpl.name)
+  set(includeMemorySeed, false)
+  set(restoreAutomations, tpl.scheduleCount > 0)
+  const nextVars: Record<string, string> = {}
+  for (const v of tpl.variables) {
+    nextVars[v.key] = v.default ?? ''
   }
-  return [...next]
+  set(varDrafts, nextVars)
 }
 
 function hydrateOverview(data: SyncOverview): void {
@@ -70,31 +81,22 @@ function hydrateOverview(data: SyncOverview): void {
     set(autoRestartInitialized, true)
   }
 
-  const validLocalFolders = new Set(data.localBots.map((b) => b.folder))
-  if (!read(localBotsInitialized) && data.localBots.length > 0) {
-    set(selectedLocalBots, [...validLocalFolders])
-    set(localBotsInitialized, true)
-  } else {
-    set(
-      selectedLocalBots,
-      read(selectedLocalBots).filter((folder) => validLocalFolders.has(folder))
-    )
+  const currentSlug = read(selectedSlug)
+  const matchedTpl = data.templates.find((t) => t.slug === currentSlug)
+  if (!matchedTpl) {
+    if (data.templates.length > 0) {
+      selectTemplate(data.templates[0])
+    } else {
+      set(selectedSlug, '')
+      set(varDrafts, {})
+    }
   }
 
-  if (!data.backupManifest) {
-    set(selectedRemoteBots, [])
-    set(remoteBotsInitialized, false)
-  } else {
-    const validRemoteFolders = new Set(data.backupManifest.bots.map((b) => b.folder))
-    if (!read(remoteBotsInitialized) && data.backupManifest.bots.length > 0) {
-      set(selectedRemoteBots, [...validRemoteFolders])
-      set(remoteBotsInitialized, true)
-    } else {
-      set(
-        selectedRemoteBots,
-        read(selectedRemoteBots).filter((folder) => validRemoteFolders.has(folder))
-      )
-    }
+  const currentExportFolder = read(exportBotFolder)
+  if (!data.localBots.some((b) => b.folder === currentExportFolder)) {
+    const first = data.localBots[0]
+    set(exportBotFolder, first?.folder ?? '')
+    set(exportSlugDraft, first?.folder ?? '')
   }
 }
 
@@ -106,12 +108,12 @@ async function loadOverview(announceScan = false): Promise<void> {
     hydrateOverview(data)
     if (announceScan) {
       set(banner, {
-        level: data.backupError ? 'warning' : data.backupManifest ? 'success' : 'warning',
-        message: data.backupError
-          ? data.backupError
-          : data.backupManifest
-            ? `已扫描本地同步目录：发现 ${data.backupManifest.bots.length} 个 Bot`
-            : `未在 ${data.localRepoPath} 发现 manifest.json，请先在终端执行上方 Git 拉取命令`
+        level: data.templatesError ? 'warning' : data.templates.length > 0 ? 'success' : 'warning',
+        message: data.templatesError
+          ? data.templatesError
+          : data.templates.length > 0
+            ? `已扫描本地模板库：发现 ${data.templates.length} 个 Bot 模板`
+            : `未在 ${data.localRepoPath}/bots 发现模板，请先在终端拉取仓库或导出本地 Bot`
       })
     }
   } catch (error) {
@@ -124,26 +126,20 @@ async function loadOverview(announceScan = false): Promise<void> {
   }
 }
 
-async function runExport(): Promise<void> {
+async function runInstantiate(tpl: BotTemplateSummary): Promise<void> {
   set(busy, true)
   set(banner, null)
-  set(skippedFiles, [])
   try {
-    const res = await plugin.request('sync.export', {
-      includeMemory: read(includeMemory),
-      includeAutomations: read(includeAutomations),
-      botFolders: read(selectedLocalBots),
-      commitMessage: read(commitMessage).trim() || undefined
+    const res = await plugin.request('sync.instantiateTemplate', {
+      slug: tpl.slug,
+      vars: read(varDrafts),
+      targetFolder: read(targetFolderDraft).trim() || undefined,
+      targetName: read(targetNameDraft).trim() || undefined,
+      includeMemorySeed: tpl.hasMemorySeed && read(includeMemorySeed),
+      restoreAutomations: tpl.scheduleCount > 0 && read(restoreAutomations),
+      autoRestart: read(autoRestart)
     })
-    set(skippedFiles, res.skippedFiles)
-    set(exportCommands, res.gitCommands)
-    set(commitMessage, '')
-    set(banner, {
-      level: res.skippedFiles.length > 0 ? 'warning' : 'success',
-      message: res.message
-    })
-    const refreshed = await plugin.request('sync.overview', {})
-    hydrateOverview(refreshed)
+    set(banner, { level: 'info', message: res.message })
   } catch (error) {
     set(banner, {
       level: 'danger',
@@ -154,16 +150,33 @@ async function runExport(): Promise<void> {
   }
 }
 
-async function runApply(): Promise<void> {
+async function runExportTemplate(): Promise<void> {
+  const botFolder = read(exportBotFolder)
+  if (!botFolder) {
+    return
+  }
   set(busy, true)
   set(banner, null)
+  set(skippedFiles, [])
+  set(hardcodedPaths, [])
   try {
-    const res = await plugin.request('sync.apply', {
-      restoreAutomations: read(restoreAutomations),
-      botFolders: read(selectedRemoteBots),
-      autoRestart: read(autoRestart)
+    const res = await plugin.request('sync.exportTemplate', {
+      botFolder,
+      slug: read(exportSlugDraft).trim() || botFolder,
+      description: read(exportDescDraft).trim() || undefined,
+      withMemorySeed: read(exportWithMemorySeed),
+      commitMessage: read(commitMessage).trim() || undefined
     })
-    set(banner, { level: 'info', message: res.message })
+    set(skippedFiles, res.skippedFiles)
+    set(hardcodedPaths, res.hardcodedPaths)
+    set(exportCommands, res.gitCommands)
+    set(commitMessage, '')
+    set(banner, {
+      level: res.skippedFiles.length > 0 || res.hardcodedPaths.length > 0 ? 'warning' : 'success',
+      message: res.message
+    })
+    const refreshed = await plugin.request('sync.overview', {})
+    hydrateOverview(refreshed)
   } catch (error) {
     set(banner, {
       level: 'danger',
@@ -200,42 +213,238 @@ export function setup(ctx: PanelContext): void {
   void loadOverview(false)
 }
 
+function TemplatesTab({ data }: { data: SyncOverview }) {
+  const isBusy = read(busy)
+  const currentSlug = read(selectedSlug)
+  const currentVars = read(varDrafts)
+  const selectedTpl = data.templates.find((t) => t.slug === currentSlug) ?? null
+
+  return (
+    <Stack gap="md">
+      <Row justify="between">
+        <Heading level={3}>私有 Bot 模板库 ({data.templates.length})</Heading>
+        <Button size="sm" variant="outline" icon="refresh" disabled={isBusy} onPress={() => void loadOverview(true)}>
+          扫描模板库
+        </Button>
+      </Row>
+
+      {data.pullCommands ? (
+        <Collapsible title="拉取 / 更新私有模板仓库" description="在终端执行 Git 拉取后再点「扫描模板库」">
+          <CodeView code={data.pullCommands} language="bash" label={data.hasGitDir ? 'git pull' : 'git clone'} />
+        </Collapsible>
+      ) : null}
+
+      {data.templatesError ? (
+        <Box gap="xs" padding="sm" border="warning" radius="md" background="warning">
+          <Text size="xs">{data.templatesError}</Text>
+        </Box>
+      ) : null}
+
+      {data.templates.length === 0 ? (
+        <Box gap="xs" padding="sm" border radius="md" background="muted">
+          <Text size="sm">
+            未在 {data.localRepoPath}/bots 发现模板。你可以先拉取私有模板仓库，或在「存为模板」页导出本机 Bot。
+          </Text>
+        </Box>
+      ) : (
+        <Stack gap="sm">
+          {data.templates.map((tpl) => {
+            const isSelected = tpl.slug === currentSlug
+            return (
+              <Box
+                key={tpl.slug}
+                gap="xs"
+                padding="sm"
+                border={isSelected ? 'accent' : !tpl.valid ? 'danger' : true}
+                radius="md"
+                background="card"
+              >
+                <Row justify="between">
+                  <Text weight="semibold" size="sm">
+                    {tpl.name}
+                  </Text>
+                  <Row gap="xs">
+                    <Badge tone="accent">{tpl.agent}</Badge>
+                    {tpl.hasMemorySeed ? <Badge tone="success">memory-seed</Badge> : null}
+                    {!tpl.valid ? <Badge tone="danger">校验异常</Badge> : null}
+                  </Row>
+                </Row>
+                {tpl.description ? (
+                  <Text muted size="xs">
+                    {tpl.description}
+                  </Text>
+                ) : null}
+                <Row justify="between">
+                  <Text muted size="xs">
+                    {tpl.variables.length} 变量 · {tpl.skillCount} skills · {tpl.toolCount} MCP · {tpl.scheduleCount}{' '}
+                    schedules
+                  </Text>
+                  <Button
+                    size="sm"
+                    variant={isSelected ? 'solid' : 'outline'}
+                    tone={isSelected ? 'accent' : undefined}
+                    onPress={() => selectTemplate(tpl)}
+                  >
+                    {isSelected ? '已选中' : '使用模板'}
+                  </Button>
+                </Row>
+              </Box>
+            )
+          })}
+        </Stack>
+      )}
+
+      {selectedTpl ? (
+        <Box gap="sm" padding="sm" border="accent" radius="md" background="card">
+          <Row justify="between">
+            <Heading level={3}>从模板创建：{selectedTpl.name}</Heading>
+            <Badge tone={selectedTpl.existsLocally ? 'warning' : 'success'}>
+              {selectedTpl.existsLocally ? '默认目录已存在' : '新 Bot'}
+            </Badge>
+          </Row>
+
+          {selectedTpl.errors.length > 0 ? (
+            <Box gap="xs" padding="sm" border="danger" radius="md" background="danger">
+              {selectedTpl.errors.map((err) => (
+                <Text key={err} size="xs">
+                  {err}
+                </Text>
+              ))}
+            </Box>
+          ) : null}
+
+          {selectedTpl.warnings.length > 0 ? (
+            <Box gap="xs" padding="sm" border="warning" radius="md" background="warning">
+              {selectedTpl.warnings.map((warn) => (
+                <Text key={warn} size="xs">
+                  {warn}
+                </Text>
+              ))}
+            </Box>
+          ) : null}
+
+          {selectedTpl.requirements.clis.length > 0 || selectedTpl.requirements.notes.length > 0 ? (
+            <Box gap="xs" padding="sm" border radius="md" background="muted">
+              <Text weight="semibold" size="xs">
+                目标机前置依赖
+              </Text>
+              {selectedTpl.requirements.clis.length > 0 ? (
+                <Text muted size="xs">
+                  CLI：{selectedTpl.requirements.clis.join(', ')}
+                </Text>
+              ) : null}
+              {selectedTpl.requirements.notes.map((note) => (
+                <Text key={note} muted size="xs">
+                  • {note}
+                </Text>
+              ))}
+            </Box>
+          ) : null}
+
+          <Field label="Bot 名称" description="可自定义名称，支持同一模板在本机创建多个实例">
+            <Input
+              label="Bot Name"
+              labelHidden
+              value={read(targetNameDraft)}
+              onChange={(v) => set(targetNameDraft, v)}
+            />
+          </Field>
+
+          <Field label="目标目录名（folder）" description="小写字母/数字/连字符；改名即可新建独立实例，不覆盖已有 Bot">
+            <Input
+              label="Target Folder"
+              labelHidden
+              value={read(targetFolderDraft)}
+              onChange={(v) => set(targetFolderDraft, v)}
+            />
+          </Field>
+
+          {selectedTpl.variables.length > 0 ? (
+            <Stack gap="xs">
+              <Text weight="semibold" size="sm">
+                模板变量
+              </Text>
+              {selectedTpl.variables.map((v) => (
+                <Field
+                  key={v.key}
+                  label={v.key}
+                  required={v.required !== false}
+                  description={v.description || (v.example ? `示例：${v.example}` : undefined)}
+                >
+                  <Input
+                    label={v.key}
+                    labelHidden
+                    placeholder={v.example || v.default || ''}
+                    value={currentVars[v.key] ?? ''}
+                    onChange={(val) => set(varDrafts, { ...currentVars, [v.key]: val })}
+                  />
+                </Field>
+              ))}
+            </Stack>
+          ) : null}
+
+          {selectedTpl.hasMemorySeed ? (
+            <Switch
+              label="注入 memory-seed 可移植记忆（默认关闭，仅按纯模板创建空白记忆）"
+              checked={read(includeMemorySeed)}
+              onChange={(v) => set(includeMemorySeed, v)}
+            />
+          ) : null}
+
+          {selectedTpl.scheduleCount > 0 ? (
+            <Switch
+              label="导入周期定时任务（默认保持暂停，避免重复运行）"
+              checked={read(restoreAutomations)}
+              onChange={(v) => set(restoreAutomations, v)}
+            />
+          ) : null}
+
+          {data.canAutoRestart ? (
+            <Switch
+              label="自动退出并重启 Orca（关闭则需在 10 分钟内手动退出触发离线写入）"
+              checked={read(autoRestart)}
+              onChange={(v) => set(autoRestart, v)}
+            />
+          ) : (
+            <Text muted size="xs">
+              检测到无头 Runtime，已禁用自动重启；远端 SSH 主机推荐使用仓库自带的 orca-migrate Agent Skill。
+            </Text>
+          )}
+
+          <Row justify="end">
+            <Button
+              variant="solid"
+              tone="accent"
+              disabled={isBusy || !selectedTpl.valid}
+              onPress={() => void runInstantiate(selectedTpl)}
+            >
+              {isBusy
+                ? '准备中…'
+                : read(autoRestart) && data.canAutoRestart
+                  ? '从模板创建 Bot 并重启 Orca'
+                  : '准备离线创建（待手动退出）'}
+            </Button>
+          </Row>
+        </Box>
+      ) : null}
+    </Stack>
+  )
+}
+
 function ExportTab({ data }: { data: SyncOverview }) {
-  const picked = read(selectedLocalBots)
+  const pickedFolder = read(exportBotFolder)
   const skipped = read(skippedFiles)
+  const pathsFound = read(hardcodedPaths)
   const cmds = read(exportCommands)
   const isBusy = read(busy)
 
   return (
     <Stack gap="md">
       <Box gap="xs" padding="sm" border radius="md" background="card">
-        <Heading level={3}>第 1 步：选择 Bot 导出项</Heading>
-        <Switch
-          label="包含 Bot 记忆（MEMORY.md 与 memory/）"
-          checked={read(includeMemory)}
-          onChange={(v) => set(includeMemory, v)}
-        />
-        <Switch
-          label="包含 Bot 周期定时任务（导出时统一暂停，不含外部连接器事件触发）"
-          checked={read(includeAutomations)}
-          onChange={(v) => set(includeAutomations, v)}
-        />
-      </Box>
-
-      <Box gap="xs" padding="sm" border radius="md" background="card">
         <Row justify="between">
-          <Heading level={3}>本机 Bots ({data.localBots.length})</Heading>
-          <Button
-            size="sm"
-            variant="ghost"
-            onPress={() =>
-              set(
-                selectedLocalBots,
-                picked.length === data.localBots.length ? [] : data.localBots.map((b) => b.folder)
-              )
-            }
-          >
-            {picked.length === data.localBots.length ? '取消全选' : '全选'}
+          <Heading level={3}>选择要存为模板的本机 Bot ({data.localBots.length})</Heading>
+          <Button size="sm" variant="ghost" icon="refresh" disabled={isBusy} onPress={() => void loadOverview(false)}>
+            刷新
           </Button>
         </Row>
         {data.localBots.length === 0 ? (
@@ -243,29 +452,85 @@ function ExportTab({ data }: { data: SyncOverview }) {
             当前 Profile 还没有创建 Bot。
           </Text>
         ) : (
-          data.localBots.map((bot) => (
-            <Checkbox
-              key={bot.folder}
-              label={`${bot.name} (${bot.agent})`}
-              description={`~/.orca/bots/${bot.folder} · ${bot.skillCount} skills · ${bot.toolCount} MCP · ${bot.automationCount} schedules${bot.hasMemory ? ' · 含记忆' : ''}`}
-              checked={picked.includes(bot.folder)}
-              onChange={(checked) => set(selectedLocalBots, toggleInList(picked, bot.folder, checked))}
-            />
-          ))
+          data.localBots.map((bot) => {
+            const isPicked = bot.folder === pickedFolder
+            return (
+              <Box
+                key={bot.folder}
+                gap="xs"
+                padding="sm"
+                border={isPicked ? 'accent' : true}
+                radius="md"
+                background={isPicked ? 'muted' : 'card'}
+              >
+                <Row justify="between">
+                  <Text weight="semibold" size="sm">
+                    {bot.name} ({bot.agent})
+                  </Text>
+                  <Button
+                    size="sm"
+                    variant={isPicked ? 'solid' : 'outline'}
+                    tone={isPicked ? 'accent' : undefined}
+                    onPress={() => {
+                      set(exportBotFolder, bot.folder)
+                      set(exportSlugDraft, bot.folder)
+                    }}
+                  >
+                    {isPicked ? '已选中' : '选择'}
+                  </Button>
+                </Row>
+                <Text muted size="xs">
+                  ~/.orca/bots/{bot.folder} · {bot.skillCount} skills · {bot.toolCount} MCP · {bot.automationCount}{' '}
+                  schedules{bot.hasMemory ? ' · 含记忆' : ''}
+                </Text>
+              </Box>
+            )
+          })
         )}
       </Box>
 
-      <Input
-        label="Git 提交说明（用于生成命令，可选）"
-        placeholder="例如：backup research-assistant bot"
-        value={read(commitMessage)}
-        onChange={(v) => set(commitMessage, v)}
-      />
+      {pickedFolder ? (
+        <Box gap="sm" padding="sm" border radius="md" background="card">
+          <Field label="模板标识（slug）" description="将写入 <repo>/bots/<slug>/template.json">
+            <Input
+              label="Template Slug"
+              labelHidden
+              value={read(exportSlugDraft)}
+              onChange={(v) => set(exportSlugDraft, v)}
+            />
+          </Field>
+          <Field label="模板简介（可选）">
+            <Input
+              label="Description"
+              labelHidden
+              placeholder="例如：Research assistant template"
+              value={read(exportDescDraft)}
+              onChange={(v) => set(exportDescDraft, v)}
+            />
+          </Field>
+          <Switch
+            label="附带导出 memory-seed（默认关闭，仅导出纯模板；建议随后用 Agent Skill 提炼脱敏）"
+            checked={read(exportWithMemorySeed)}
+            onChange={(v) => set(exportWithMemorySeed, v)}
+          />
+          <Input
+            label="Git 提交说明（可选）"
+            placeholder="例如：add research-assistant bot template"
+            value={read(commitMessage)}
+            onChange={(v) => set(commitMessage, v)}
+          />
+          <Row justify="end">
+            <Button variant="solid" tone="accent" disabled={isBusy} onPress={() => void runExportTemplate()}>
+              {isBusy ? '导出中…' : '导出模板骨架并生成 Git 命令'}
+            </Button>
+          </Row>
+        </Box>
+      ) : null}
 
       {skipped.length > 0 ? (
         <Box gap="xs" padding="sm" border="warning" radius="md" background="warning">
           <Text weight="semibold" tone="warning">
-            已自动跳过 {skipped.length} 个敏感/受限项（未写入同步目录）：
+            已自动跳过 {skipped.length} 个敏感/受限项：
           </Text>
           {skipped.map((item) => (
             <Text key={`${item.file}:${item.reason}`} size="xs">
@@ -275,146 +540,25 @@ function ExportTab({ data }: { data: SyncOverview }) {
         </Box>
       ) : null}
 
-      <Row justify="between">
-        <Button variant="outline" icon="refresh" disabled={isBusy} onPress={() => void loadOverview(false)}>
-          刷新列表
-        </Button>
-        <Button
-          variant="solid"
-          tone="accent"
-          disabled={isBusy || picked.length === 0}
-          onPress={() => void runExport()}
-        >
-          {isBusy ? '导出中…' : '导出 Bots 并生成 Git 命令'}
-        </Button>
-      </Row>
+      {pathsFound.length > 0 ? (
+        <Box gap="xs" padding="sm" border="warning" radius="md" background="warning">
+          <Text weight="semibold" tone="warning">
+            检测到 {pathsFound.length} 处硬编码绝对路径（建议运行 orca-migrate Agent Skill 参数化为 {'{{var}}'}）：
+          </Text>
+          {pathsFound.slice(0, 8).map((item) => (
+            <Text key={`${item.file}:${item.line}:${item.match}`} size="xs">
+              {item.file}:{item.line} — {item.match}
+            </Text>
+          ))}
+        </Box>
+      ) : null}
 
       {cmds ? (
         <Stack gap="xs">
-          <Heading level={3}>第 2 步：在终端执行以下 Git 命令</Heading>
+          <Heading level={3}>在终端执行以下 Git 命令提交模板</Heading>
           <CodeView code={cmds} language="bash" label="commit & push" />
         </Stack>
       ) : null}
-    </Stack>
-  )
-}
-
-function RestoreTab({ data }: { data: SyncOverview }) {
-  const backup = data.backupManifest
-  const picked = read(selectedRemoteBots)
-  const isBusy = read(busy)
-
-  return (
-    <Stack gap="md">
-      {data.pullCommands ? (
-        <Stack gap="xs">
-          <Heading level={3}>第 1 步：在终端拉取私有备份仓库</Heading>
-          <CodeView code={data.pullCommands} language="bash" label={data.hasGitDir ? 'git pull' : 'git clone'} />
-        </Stack>
-      ) : null}
-
-      {data.backupError ? (
-        <Box gap="xs" padding="sm" border="warning" radius="md" background="warning">
-          <Text size="xs">{data.backupError}</Text>
-        </Box>
-      ) : null}
-
-      <Row justify="between">
-        <Text muted size="sm">
-          终端拉取完成后，点击扫描读取本地目录中的 Bot 备份。
-        </Text>
-        <Button
-          size="sm"
-          variant="outline"
-          icon="refresh"
-          disabled={isBusy}
-          onPress={() => void loadOverview(true)}
-        >
-          扫描本地备份
-        </Button>
-      </Row>
-
-      {!backup ? (
-        <Box gap="xs" padding="sm" border radius="md" background="muted">
-          <Text size="sm">
-            当前本地目录（{data.localRepoPath}）还没有有效的 manifest.json。请先在终端执行上方 Git 命令，再点击「扫描本地备份」。
-          </Text>
-        </Box>
-      ) : (
-        <Stack gap="md">
-          <Box gap="xs" padding="sm" border radius="md" background="muted">
-            <Row justify="between">
-              <Text weight="semibold" size="sm">
-                备份来源：{backup.hostname || backup.sourcePlatform}
-              </Text>
-              <Badge tone="accent">{backup.sourcePlatform}</Badge>
-            </Row>
-            <Text muted size="xs">
-              导出时间：{backup.exportedAt}
-            </Text>
-          </Box>
-
-          <Box gap="xs" padding="sm" border radius="md" background="card">
-            <Heading level={3}>第 2 步：选择恢复项</Heading>
-            <Switch
-              label="恢复 Bot 周期定时任务（默认保持暂停，避免双机重复运行）"
-              checked={read(restoreAutomations)}
-              onChange={(v) => set(restoreAutomations, v)}
-            />
-            {data.canAutoRestart ? (
-              <Switch
-                label="自动退出并重启 Orca（关闭则需在 10 分钟内手动退出触发离线写入）"
-                checked={read(autoRestart)}
-                onChange={(v) => set(autoRestart, v)}
-              />
-            ) : (
-              <Text muted size="xs">
-                检测到无头 Runtime，已禁用自动重启：点击恢复后请在 10 分钟内手动停止服务以触发离线写入。
-              </Text>
-            )}
-          </Box>
-
-          <Box gap="xs" padding="sm" border radius="md" background="card">
-            <Heading level={3}>可恢复的 Bots ({backup.bots.length})</Heading>
-            {backup.bots.length === 0 ? (
-              <Text muted size="sm">
-                当前备份中没有 Bot。
-              </Text>
-            ) : (
-              backup.bots.map((bot) => (
-                <Checkbox
-                  key={bot.folder}
-                  label={`${bot.name} (${bot.agent}) — ${bot.existsLocally ? '更新已有' : '新建'}`}
-                  description={`~/.orca/bots/${bot.folder} · ${bot.skillCount} skills · ${bot.toolCount} MCP · ${bot.automationCount} schedules${bot.hasMemory ? ' · 含记忆' : ''}`}
-                  checked={picked.includes(bot.folder)}
-                  onChange={(checked) => set(selectedRemoteBots, toggleInList(picked, bot.folder, checked))}
-                />
-              ))
-            )}
-          </Box>
-
-          <Box gap="xs" padding="sm" border="warning" radius="md" background="warning">
-            <Text size="xs">
-              安全机制：仅写入 Bots 相关数据，不动你的 Orca 全局设置；写入前会校验全部备份文件并自动备份 profile-state.db，失败时自动回滚磁盘目录。
-            </Text>
-          </Box>
-
-          <Row justify="end">
-            <Button
-              variant="solid"
-              tone="accent"
-              disabled={isBusy || picked.length === 0}
-              onPress={() => void runApply()}
-            >
-              {isBusy
-                ? '准备中…'
-                : read(autoRestart) && data.canAutoRestart
-                  ? '离线恢复 Bots 并重启 Orca'
-                  : '准备离线恢复（待手动退出）'}
-            </Button>
-          </Row>
-        </Stack>
-      )}
     </Stack>
   )
 }
@@ -424,8 +568,8 @@ function RepoTab({ data }: { data: SyncOverview }) {
   return (
     <Stack gap="md">
       <Field
-        label="私有 Git 仓库地址"
-        description="仅用于生成可复制的 git clone / remote / push 命令，插件不会后台执行 git"
+        label="私有 Git 模板仓库地址"
+        description="仅用于生成可复制的 git clone / pull / push 命令，插件不会后台执行 git"
       >
         <Input
           label="Repo URL"
@@ -444,7 +588,7 @@ function RepoTab({ data }: { data: SyncOverview }) {
           onChange={(v) => set(branchDraft, v)}
         />
       </Field>
-      <Field label="本地同步目录（可选）" description="支持 ~/ 缩写，留空默认使用 ~/.orca-profile-sync/repo">
+      <Field label="本地模板仓库目录（可选）" description="支持 ~/ 缩写，留空默认使用 ~/.orca-profile-sync/repo">
         <Input
           label="Local Path"
           labelHidden
@@ -459,6 +603,15 @@ function RepoTab({ data }: { data: SyncOverview }) {
         </Button>
       </Row>
 
+      <Box gap="xs" padding="sm" border radius="md" background="muted">
+        <Text weight="semibold" size="xs">
+          远端 SSH 服务器 & 实验性通用设置迁移
+        </Text>
+        <Text muted size="xs">
+          远端无头 orcad 主机、记忆语义提炼或实验性 Orca 通用设置迁移，请在对应机器使用同仓库内置的 orca-migrate Agent Skill。
+        </Text>
+      </Box>
+
       <Collapsible title="本机检测路径" description="用于排查多 Profile 或自定义目录问题">
         <Stack gap="xs">
           <Text muted size="xs">
@@ -471,7 +624,7 @@ function RepoTab({ data }: { data: SyncOverview }) {
             Bots Root: {data.botsRoot}
           </Text>
           <Text muted size="xs">
-            Sync Dir: {data.localRepoPath} ({data.hasGitDir ? '已初始化 .git' : '未初始化 .git'})
+            Template Repo: {data.localRepoPath} ({data.hasGitDir ? '已初始化 .git' : '未初始化 .git'})
           </Text>
         </Stack>
       </Collapsible>
@@ -487,8 +640,10 @@ export default function Panel() {
   return (
     <Stack gap="md">
       <Row justify="between">
-        <Heading>Bot Sync</Heading>
-        {data ? <Badge tone={data.hasGitDir ? 'success' : 'warning'}>{data.hasGitDir ? data.branch : '待执行 Git'}</Badge> : null}
+        <Heading>Bot Templates</Heading>
+        {data ? (
+          <Badge tone={data.hasGitDir ? 'success' : 'warning'}>{data.hasGitDir ? data.branch : '待执行 Git'}</Badge>
+        ) : null}
       </Row>
 
       {status ? (
@@ -511,7 +666,7 @@ export default function Panel() {
           background={receipt.status === 'success' ? 'success' : 'danger'}
         >
           <Text weight="semibold" size="xs">
-            上次离线恢复（{receipt.timestamp}）：{receipt.message}
+            上次离线创建（{receipt.timestamp}）：{receipt.message}
           </Text>
           {receipt.backupPath ? (
             <Text muted size="xs">
@@ -524,7 +679,7 @@ export default function Panel() {
       {!data ? (
         <Stack gap="sm">
           <Text muted size="sm">
-            正在读取本机 Orca Bots…
+            正在读取本机 Orca Bots 与模板库…
           </Text>
           <Row justify="start">
             <Button size="sm" variant="outline" icon="refresh" disabled={read(busy)} onPress={() => void loadOverview(false)}>
@@ -533,12 +688,12 @@ export default function Panel() {
           </Row>
         </Stack>
       ) : (
-        <Tabs label="Sync sections" value={read(activeTab)} onChange={(v) => set(activeTab, v)}>
-          <Tab value="export" label="备份" icon="upload">
-            <ExportTab data={data} />
+        <Tabs label="Template sections" value={read(activeTab)} onChange={(v) => set(activeTab, v)}>
+          <Tab value="templates" label="模板库" icon="download">
+            <TemplatesTab data={data} />
           </Tab>
-          <Tab value="restore" label="恢复" icon="download">
-            <RestoreTab data={data} />
+          <Tab value="export" label="存为模板" icon="upload">
+            <ExportTab data={data} />
           </Tab>
           <Tab value="repo" label="仓库" icon="settings">
             <RepoTab data={data} />

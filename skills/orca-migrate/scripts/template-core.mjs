@@ -1,0 +1,1469 @@
+import { randomUUID } from 'node:crypto'
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, posix, relative, resolve, sep } from 'node:path'
+import { backupProfileDatabase, nodeSqliteDriver, readProfileSnapshot } from './orca-store.mjs'
+
+export const TEMPLATE_FORMAT_VERSION = 3
+export const EXPORT_DOMAINS = ['schemaVersion', 'bots', 'botsNewerAgents', 'botOrder', 'automations']
+export const APPLY_DOMAINS = [
+  'schemaVersion',
+  'bots',
+  'botsNewerAgents',
+  'botOrder',
+  'projectGroups',
+  'folderWorkspaces',
+  'automations'
+]
+
+// Matches Orca's src/shared/bots/bot-older-build-support.ts: legacy 7 stay in `bots`, others in `botsNewerAgents`.
+const BOT_AGENTS_LEGACY_DOMAIN = new Set([
+  'claude',
+  'codex',
+  'grok',
+  'opencode',
+  'omp',
+  'pi',
+  'antigravity'
+])
+
+const SENSITIVE_FILE_NAMES = new Set([
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.env.development',
+  'credentials.json',
+  'auth.json',
+  'tokens.json',
+  'secrets.json',
+  'id_rsa',
+  'id_ed25519'
+])
+
+const SENSITIVE_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.kdbx'])
+const ORCA_GENERATED_BOT_FILES = new Set(['AGENTS.md', 'CLAUDE.md', 'bot.json'])
+
+// Aligned with Orca's src/shared/bots/bot-text-scan.ts.
+const SECRET_LINE_PATTERN =
+  /\b(passwords?|passwd|passcodes?|pins?|api ?keys?|secrets?|tokens?|private ?keys?|cookies?|credentials?|authorization)\b.*?(:|=|\bis\b)\s*\S|\bbearer\s+\S/i
+
+const SECRET_SHAPE_RULES = [
+  { name: 'Private key block', regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
+  { name: 'Anthropic API key', regex: /\bsk-ant-[\w-]{8,}\b/ },
+  { name: 'OpenAI / provider key', regex: /\bsk-[\w-]{16,}\b/ },
+  { name: 'GitHub token', regex: /\b(?:gh[opsu]_[\w]{8,}|github_pat_\w{8,})\b/ },
+  { name: 'Slack token', regex: /\b(?:xox[abprse]-[\w-]{8,}|xapp-[\w-]{8,})\b/ },
+  { name: 'AWS access key', regex: /\bAKIA[0-9A-Z]{12,}\b/ },
+  { name: 'Google API key', regex: /\bAIza[\w-]{20,}\b/ },
+  { name: 'Tavily API key', regex: /\btvly-[\w-]{8,}\b/ },
+  { name: 'JWT token', regex: /\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,}\b/ },
+  { name: 'URL with embedded credentials', regex: /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/i }
+]
+
+// Hardcoded host-specific absolute path patterns to surface for Agent parameterization.
+const HARDCODED_PATH_PATTERNS = [
+  /(?<![A-Za-z0-9_:/])\/(?:home|Users)\/[A-Za-z0-9._-]+(?:\/[^\s`"'<>)\],;]+)*/g,
+  /(?<![A-Za-z0-9_])(?:[A-Za-z]:\\Users\\[^\s`"'<>)\],;]+)/g,
+  /(?<![A-Za-z0-9_:/])\/(?:mnt\/[a-z]|opt|srv|data)\/[A-Za-z0-9._-]+(?:\/[^\s`"'<>)\],;]+)*/g
+]
+
+const MAX_BOT_FILE_BYTES = 2 * 1024 * 1024
+export const VALID_BOT_FOLDER = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+export const VALID_VAR_KEY = /^[a-z][a-z0-9_]*$/
+const PLACEHOLDER_REGEX = /\{\{([a-z][a-z0-9_]*)\}\}/g
+const CLEARABLE_PORTABLE_BOT_FIELDS = ['launch', 'permissionMode', 'avatarColor', 'avatarOutfit', 'sidebarOrder']
+
+function isDirectoryPath(p) {
+  try {
+    return statSync(p).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function isProbablyUtf8Text(buf) {
+  const sampleLen = Math.min(buf.length, 8192)
+  for (let i = 0; i < sampleLen; i++) {
+    if (buf[i] === 0) {
+      return false
+    }
+  }
+  return true
+}
+
+export function isSensitiveFileName(fileName) {
+  const lower = fileName.toLowerCase()
+  if (SENSITIVE_FILE_NAMES.has(lower) || lower.startsWith('.env.')) {
+    return true
+  }
+  const dot = lower.lastIndexOf('.')
+  return dot >= 0 && SENSITIVE_EXTENSIONS.has(lower.slice(dot))
+}
+
+/** Scans text using Orca's bot-text-scan rules (camelCase/snake_case split + known token shapes). */
+export function findSecretsInText(text) {
+  for (const rule of SECRET_SHAPE_RULES) {
+    if (rule.regex.test(text)) {
+      return rule.name
+    }
+  }
+  const lines = text.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const normalized = lines[i]
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .replace(/_/g, ' ')
+    if (SECRET_LINE_PATTERN.test(normalized)) {
+      return `Secret assignment on line ${i + 1}`
+    }
+  }
+  return null
+}
+
+/** Finds hardcoded host-specific absolute paths in text so Agents can templatize them. */
+export function findHardcodedPathsInText(text) {
+  const hits = []
+  const lines = text.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    for (const pattern of HARDCODED_PATH_PATTERNS) {
+      pattern.lastIndex = 0
+      let match
+      while ((match = pattern.exec(line)) !== null) {
+        hits.push({ line: i + 1, match: match[0] })
+      }
+    }
+  }
+  return hits
+}
+
+/** Merges Orca's `bots` + `botsNewerAgents` domains respecting `botOrder`. */
+export function mergeStoredBots(values) {
+  const legacy = Array.isArray(values?.bots) ? values.bots : []
+  const newer = Array.isArray(values?.botsNewerAgents) ? values.botsNewerAgents : []
+  const byId = new Map()
+  for (const bot of [...legacy, ...newer]) {
+    if (bot && typeof bot.id === 'string' && !byId.has(bot.id)) {
+      byId.set(bot.id, bot)
+    }
+  }
+  const order = Array.isArray(values?.botOrder) ? values.botOrder : []
+  const ordered = []
+  for (const id of order) {
+    const found = byId.get(id)
+    if (found) {
+      ordered.push(found)
+      byId.delete(id)
+    }
+  }
+  for (const bot of byId.values()) {
+    ordered.push(bot)
+  }
+  return ordered
+}
+
+/** Partitions Bots back into Orca's `bots` / `botsNewerAgents` / `botOrder` domains. */
+export function partitionStoredBots(allBots) {
+  const readable = []
+  const newer = []
+  for (const bot of allBots) {
+    if (BOT_AGENTS_LEGACY_DOMAIN.has(bot.agent)) {
+      readable.push(bot)
+    } else {
+      newer.push(bot)
+    }
+  }
+  return {
+    bots: readable,
+    // Match Orca's setBots invariant: omit/delete botsNewerAgents and botOrder when newer is empty.
+    botsNewerAgents: newer.length > 0 ? newer : null,
+    botOrder: newer.length > 0 ? allBots.map((b) => b.id) : null
+  }
+}
+
+/** Extracts portable Bot metadata (strips machine/account connectors, project IDs & chat sessions). */
+export function sanitizeBotForExport(bot) {
+  return {
+    name: bot.name,
+    defaultFolder: bot.folder,
+    agent: bot.agent ?? 'claude',
+    avatar: bot.avatar ?? null,
+    ...(bot.avatarColor !== undefined ? { avatarColor: bot.avatarColor } : {}),
+    ...(bot.avatarOutfit !== undefined ? { avatarOutfit: bot.avatarOutfit } : {}),
+    ...(bot.launch !== undefined ? { launch: bot.launch } : {}),
+    ...(bot.permissionMode !== undefined ? { permissionMode: bot.permissionMode } : {}),
+    notifications: bot.notifications ?? {
+      needsPermission: true,
+      taskComplete: true,
+      couldNotFinish: true
+    },
+    ...(bot.sidebarOrder !== undefined ? { sidebarOrder: bot.sidebarOrder } : {})
+  }
+}
+
+/**
+ * Extracts portable recurring Bot schedules matching Orca's bot-package-apply / automation-definition schema.
+ * Drops one-shot waits (`once`), connector-bound event triggers (`on`), `bot.chat`, `bot.resultsTo`, and shell `precheck`.
+ */
+export function sanitizeScheduleForExport(automation) {
+  if (!automation || automation.once) {
+    return null
+  }
+  if (Array.isArray(automation.on) && automation.on.length > 0) {
+    return null
+  }
+  const rrule = typeof automation.rrule === 'string' ? automation.rrule.trim() : ''
+  if (!rrule || /\bCOUNT=0\b/i.test(rrule)) {
+    return null
+  }
+  return {
+    name: String(automation.name ?? ''),
+    prompt: String(automation.prompt ?? ''),
+    rrule,
+    timezone: typeof automation.timezone === 'string' && automation.timezone ? automation.timezone : 'UTC',
+    ...(automation.timezoneExplicit ? { timezoneExplicit: true } : {}),
+    ...(automation.agentId ? { agentId: automation.agentId } : {}),
+    ...(automation.surface === 'chat' || automation.surface === 'terminal' ? { surface: automation.surface } : {}),
+    ...(automation.launchPreferences !== undefined ? { launchPreferences: automation.launchPreferences } : {}),
+    ...(automation.launchSetup !== undefined ? { launchSetup: automation.launchSetup } : {}),
+    ...(typeof automation.extraAgentArgs === 'string' && automation.extraAgentArgs.trim()
+      ? { extraAgentArgs: automation.extraAgentArgs }
+      : {}),
+    ...(typeof automation.missedRunGraceMinutes === 'number'
+      ? { missedRunGraceMinutes: automation.missedRunGraceMinutes }
+      : {})
+  }
+}
+
+function sanitizeHttpToolUrl(rawUrl) {
+  const parsed = new URL(rawUrl)
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null
+  }
+  parsed.username = ''
+  parsed.password = ''
+  parsed.search = ''
+  parsed.hash = ''
+  return parsed.toString()
+}
+
+function readExportableBotTools(botDir) {
+  const toolsPath = join(botDir, '.orca', 'bot-tools.json')
+  const tools = []
+  const skipped = []
+  if (!existsSync(toolsPath) || lstatSync(toolsPath).isSymbolicLink()) {
+    return { tools, skipped }
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(readFileSync(toolsPath, 'utf8'))
+  } catch {
+    skipped.push({ file: '.orca/bot-tools.json', reason: 'Invalid JSON skipped' })
+    return { tools, skipped }
+  }
+  if (!Array.isArray(parsed?.servers)) {
+    return { tools, skipped }
+  }
+  for (const server of parsed.servers) {
+    if (!server || typeof server.name !== 'string') {
+      continue
+    }
+    if (typeof server.url !== 'string') {
+      skipped.push({ file: `.orca/bot-tools.json (${server.name})`, reason: 'Command MCP tool excluded' })
+      continue
+    }
+    try {
+      const cleanUrl = sanitizeHttpToolUrl(server.url)
+      if (!cleanUrl) {
+        skipped.push({ file: `.orca/bot-tools.json (${server.name})`, reason: 'Non-HTTP MCP tool excluded' })
+        continue
+      }
+      tools.push({ name: server.name, url: cleanUrl })
+    } catch {
+      skipped.push({ file: `.orca/bot-tools.json (${server.name})`, reason: 'Invalid MCP tool URL skipped' })
+    }
+  }
+  return { tools, skipped }
+}
+
+/** Collects allowlisted bot files split cleanly into pure template files vs optional memory-seed files. */
+function collectBotFiles(botDir, { withMemorySeed = false } = {}) {
+  const templateFiles = []
+  const memoryFiles = []
+  const skipped = []
+  const hardcodedPaths = []
+  if (!isDirectoryPath(botDir)) {
+    return { templateFiles, memoryFiles, skipped, hardcodedPaths }
+  }
+
+  function walk(currentDir) {
+    for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+      const fullPath = join(currentDir, entry.name)
+      const relPosix = relative(botDir, fullPath).split(sep).join('/')
+
+      if (lstatSync(fullPath).isSymbolicLink()) {
+        skipped.push({ file: relPosix, reason: 'Symlink skipped for safety' })
+        continue
+      }
+
+      if (entry.isDirectory()) {
+        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'import') {
+          continue
+        }
+        if (relPosix === 'memory' && !withMemorySeed) {
+          continue
+        }
+        if (
+          relPosix === 'memory' ||
+          relPosix === 'skills' ||
+          relPosix.startsWith('memory/') ||
+          relPosix.startsWith('skills/')
+        ) {
+          walk(fullPath)
+        }
+        continue
+      }
+
+      if (ORCA_GENERATED_BOT_FILES.has(relPosix) || relPosix === 'avatar.png') {
+        continue
+      }
+
+      const isMemory = relPosix === 'MEMORY.md' || relPosix.startsWith('memory/')
+      if (isMemory && !withMemorySeed) {
+        continue
+      }
+      const isTemplateFile = relPosix === 'SOUL.md' || relPosix.startsWith('skills/')
+      if (!isTemplateFile && !isMemory) {
+        continue
+      }
+
+      if (isSensitiveFileName(entry.name)) {
+        skipped.push({ file: relPosix, reason: 'Sensitive filename excluded' })
+        continue
+      }
+
+      const st = statSync(fullPath)
+      if (st.size > MAX_BOT_FILE_BYTES) {
+        skipped.push({ file: relPosix, reason: 'File exceeds 2 MB limit' })
+        continue
+      }
+
+      const buf = readFileSync(fullPath)
+      if (isProbablyUtf8Text(buf)) {
+        const text = buf.toString('utf8')
+        const secretHit = findSecretsInText(text)
+        if (secretHit) {
+          skipped.push({ file: relPosix, reason: `Potential secret detected (${secretHit})` })
+          continue
+        }
+        const scopePrefix = isMemory ? 'memory-seed/' : 'files/'
+        for (const hit of findHardcodedPathsInText(text)) {
+          hardcodedPaths.push({ file: `${scopePrefix}${relPosix}`, line: hit.line, match: hit.match })
+        }
+      }
+
+      if (isMemory) {
+        memoryFiles.push({ relPath: relPosix, content: buf })
+      } else {
+        templateFiles.push({ relPath: relPosix, content: buf })
+      }
+    }
+  }
+
+  walk(botDir)
+  templateFiles.sort((a, b) => a.relPath.localeCompare(b.relPath))
+  memoryFiles.sort((a, b) => a.relPath.localeCompare(b.relPath))
+  return { templateFiles, memoryFiles, skipped, hardcodedPaths }
+}
+
+function listTreeFiles(rootDir) {
+  const out = []
+  if (!isDirectoryPath(rootDir)) {
+    return out
+  }
+  function walk(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, entry.name)
+      const relPosix = relative(rootDir, fullPath).split(sep).join('/')
+      const isSymlink = lstatSync(fullPath).isSymbolicLink()
+      if (isSymlink) {
+        out.push({ relPath: relPosix, fullPath, isSymlink: true })
+        continue
+      }
+      if (entry.isDirectory()) {
+        walk(fullPath)
+      } else {
+        out.push({ relPath: relPosix, fullPath, isSymlink: false })
+      }
+    }
+  }
+  walk(rootDir)
+  out.sort((a, b) => a.relPath.localeCompare(b.relPath))
+  return out
+}
+
+function countTreeFiles(dirPath) {
+  return listTreeFiles(dirPath).filter((item) => !item.isSymlink).length
+}
+
+function extractPlaceholders(text) {
+  const keys = new Set()
+  PLACEHOLDER_REGEX.lastIndex = 0
+  let match
+  while ((match = PLACEHOLDER_REGEX.exec(text)) !== null) {
+    keys.add(match[1])
+  }
+  return keys
+}
+
+/** Substitutes only declared `{{var_name}}` placeholders so unrelated syntax (e.g. ${{ ... }}) stays untouched. */
+export function renderTemplateText(text, resolvedVars, declaredKeys) {
+  if (!declaredKeys || declaredKeys.size === 0) {
+    return text
+  }
+  return text.replace(PLACEHOLDER_REGEX, (full, key) => {
+    if (!declaredKeys.has(key)) {
+      return full
+    }
+    return Object.prototype.hasOwnProperty.call(resolvedVars, key) ? String(resolvedVars[key]) : full
+  })
+}
+
+export function resolveTemplateVariables(variableDefs, providedVars = {}) {
+  const defs = Array.isArray(variableDefs) ? variableDefs : []
+  const resolved = {}
+  const missing = []
+  const declaredKeys = new Set()
+
+  for (const def of defs) {
+    if (!def || typeof def.key !== 'string' || !VALID_VAR_KEY.test(def.key)) {
+      continue
+    }
+    declaredKeys.add(def.key)
+    const raw = providedVars?.[def.key]
+    if (raw !== undefined && raw !== null && String(raw) !== '') {
+      resolved[def.key] = String(raw)
+    } else if (def.default !== undefined && def.default !== null && String(def.default) !== '') {
+      resolved[def.key] = String(def.default)
+    } else if (def.required !== false) {
+      missing.push(def.key)
+    } else {
+      resolved[def.key] = ''
+    }
+  }
+
+  return { resolved, missing, declaredKeys }
+}
+
+/** Lists all Bots currently stored in the target Orca profile along with summary metrics. */
+export function listLocalBots(paths, driver = nodeSqliteDriver) {
+  const snap = readProfileSnapshot(paths.dbPath, EXPORT_DOMAINS, driver)
+  const bots = mergeStoredBots(snap.values)
+  const automations = Array.isArray(snap.values.automations) ? snap.values.automations : []
+
+  return bots.map((bot) => {
+    const botDir = join(paths.botsRoot, bot.folder)
+    const hasMemory = existsSync(join(botDir, 'MEMORY.md')) || countTreeFiles(join(botDir, 'memory')) > 0
+    const skillCount = countTreeFiles(join(botDir, 'skills'))
+    const { tools } = readExportableBotTools(botDir)
+    const automationCount = automations.filter(
+      (a) => a?.bot?.botId === bot.id && Boolean(sanitizeScheduleForExport(a))
+    ).length
+    return {
+      id: bot.id,
+      name: bot.name,
+      folder: bot.folder,
+      agent: bot.agent ?? 'claude',
+      model: bot.launch?.model ?? null,
+      hasMemory,
+      skillCount,
+      toolCount: tools.length,
+      automationCount
+    }
+  })
+}
+
+/**
+ * Exports one local Bot into a clean Bot Template v3 skeleton (`template.json` + `files/` + optional `memory-seed/`).
+ * Pure template by default (`withMemorySeed: false`); never executes git.
+ */
+export function exportBotTemplate(paths, botFolder, templateDir, options = {}, driver = nodeSqliteDriver) {
+  const { slug = botFolder, description = '', withMemorySeed = false } = options
+  if (!VALID_BOT_FOLDER.test(slug)) {
+    throw new Error(`Invalid template slug "${slug}" (must match ${VALID_BOT_FOLDER})`)
+  }
+
+  const snap = readProfileSnapshot(paths.dbPath, EXPORT_DOMAINS, driver)
+  const allBots = mergeStoredBots(snap.values)
+  const bot = allBots.find((b) => b.folder === botFolder)
+  if (!bot) {
+    throw new Error(`Bot "${botFolder}" was not found in ${paths.dbPath}`)
+  }
+
+  const sourceDir = join(paths.botsRoot, bot.folder)
+  const allAutomations = Array.isArray(snap.values.automations) ? snap.values.automations : []
+  const schedules = allAutomations
+    .filter((a) => a?.bot?.botId === bot.id)
+    .map(sanitizeScheduleForExport)
+    .filter(Boolean)
+
+  const { templateFiles, memoryFiles, skipped, hardcodedPaths } = collectBotFiles(sourceDir, { withMemorySeed })
+  const { tools, skipped: skippedTools } = readExportableBotTools(sourceDir)
+  const skippedFiles = [...skipped, ...skippedTools]
+
+  for (let i = 0; i < schedules.length; i++) {
+    const promptSecret = findSecretsInText(schedules[i].prompt)
+    if (promptSecret) {
+      skippedFiles.push({
+        file: `schedules[${i}] (${schedules[i].name})`,
+        reason: `Potential secret detected (${promptSecret})`
+      })
+      schedules[i] = null
+      continue
+    }
+    for (const hit of findHardcodedPathsInText(schedules[i].prompt)) {
+      hardcodedPaths.push({
+        file: `template.json#schedules[${i}].prompt`,
+        line: hit.line,
+        match: hit.match
+      })
+    }
+  }
+  const cleanSchedules = schedules.filter(Boolean)
+
+  rmSync(templateDir, { recursive: true, force: true })
+  mkdirSync(join(templateDir, 'files'), { recursive: true })
+
+  for (const file of templateFiles) {
+    const dest = join(templateDir, 'files', ...file.relPath.split('/'))
+    mkdirSync(dirname(dest), { recursive: true })
+    writeFileSync(dest, file.content)
+  }
+
+  let hasMemorySeed = false
+  if (withMemorySeed && memoryFiles.length > 0) {
+    hasMemorySeed = true
+    mkdirSync(join(templateDir, 'memory-seed'), { recursive: true })
+    for (const file of memoryFiles) {
+      const dest = join(templateDir, 'memory-seed', ...file.relPath.split('/'))
+      mkdirSync(dirname(dest), { recursive: true })
+      writeFileSync(dest, file.content)
+    }
+  }
+
+  const avatarPath = join(sourceDir, 'avatar.png')
+  let hasAvatarFile = false
+  if (existsSync(avatarPath) && !lstatSync(avatarPath).isSymbolicLink()) {
+    copyFileSync(avatarPath, join(templateDir, 'avatar.png'))
+    hasAvatarFile = true
+  }
+
+  const templateJson = {
+    formatVersion: TEMPLATE_FORMAT_VERSION,
+    slug,
+    description: description || `${bot.name} Orca Bot template`,
+    bot: sanitizeBotForExport(bot),
+    variables: [],
+    requirements: {
+      agents: [bot.agent ?? 'claude'],
+      clis: [],
+      notes: []
+    },
+    tools,
+    schedules: cleanSchedules,
+    hasAvatarFile,
+    hasMemorySeed
+  }
+
+  writeFileSync(join(templateDir, 'template.json'), JSON.stringify(templateJson, null, 2) + '\n', 'utf8')
+
+  return {
+    slug,
+    templateDir,
+    templateFileCount: templateFiles.length,
+    memorySeedFileCount: memoryFiles.length,
+    hasMemorySeed,
+    hasAvatarFile,
+    toolCount: tools.length,
+    scheduleCount: cleanSchedules.length,
+    skippedFiles,
+    hardcodedPaths
+  }
+}
+
+/**
+ * Validates a Bot Template directory before commit or apply.
+ * Blocks secrets, symlinks, schema errors, and (when `vars` supplied) missing required variables.
+ * Surfaces hardcoded host paths and variable hygiene issues as warnings.
+ */
+export function validateBotTemplate(templateDir, options = {}) {
+  const { vars = null, includeMemorySeed = false } = options
+  const errors = []
+  const warnings = []
+  const hardcodedPaths = []
+
+  const jsonPath = join(templateDir, 'template.json')
+  if (!existsSync(jsonPath)) {
+    return { ok: false, errors: [`Missing template.json in ${templateDir}`], warnings, hardcodedPaths, template: null }
+  }
+  if (lstatSync(jsonPath).isSymbolicLink()) {
+    return { ok: false, errors: ['template.json must not be a symlink'], warnings, hardcodedPaths, template: null }
+  }
+
+  let template
+  try {
+    template = JSON.parse(readFileSync(jsonPath, 'utf8'))
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [`Invalid JSON in template.json: ${error instanceof Error ? error.message : String(error)}`],
+      warnings,
+      hardcodedPaths,
+      template: null
+    }
+  }
+
+  if (template?.formatVersion !== TEMPLATE_FORMAT_VERSION) {
+    errors.push(`Unsupported formatVersion: expected ${TEMPLATE_FORMAT_VERSION}, got ${template?.formatVersion}`)
+  }
+  if (typeof template?.slug !== 'string' || !VALID_BOT_FOLDER.test(template.slug)) {
+    errors.push(`Invalid template slug "${template?.slug}"`)
+  }
+  const defaultFolder = template?.bot?.defaultFolder ?? template?.slug
+  if (typeof defaultFolder !== 'string' || !VALID_BOT_FOLDER.test(defaultFolder)) {
+    errors.push(`Invalid bot.defaultFolder "${defaultFolder}"`)
+  }
+  if (typeof template?.bot?.name !== 'string' || !template.bot.name.trim()) {
+    errors.push('template.bot.name must be a non-empty string')
+  }
+
+  const templateJsonSecret = findSecretsInText(JSON.stringify(template))
+  if (templateJsonSecret) {
+    errors.push(`Potential secret detected in template.json (${templateJsonSecret})`)
+  }
+
+  const declaredKeys = new Set()
+  const variableDefs = Array.isArray(template?.variables) ? template.variables : []
+  for (const def of variableDefs) {
+    if (!def || typeof def.key !== 'string' || !VALID_VAR_KEY.test(def.key)) {
+      errors.push(`Invalid variable key "${def?.key}" (must match ${VALID_VAR_KEY})`)
+      continue
+    }
+    if (declaredKeys.has(def.key)) {
+      errors.push(`Duplicate variable key "${def.key}"`)
+    }
+    declaredKeys.add(def.key)
+  }
+
+  const tools = Array.isArray(template?.tools) ? template.tools : []
+  for (const tool of tools) {
+    if (!tool || typeof tool.name !== 'string' || typeof tool.url !== 'string') {
+      errors.push('Each entry in template.tools must have string name and url')
+      continue
+    }
+    try {
+      const clean = sanitizeHttpToolUrl(tool.url)
+      if (!clean) {
+        errors.push(`MCP tool "${tool.name}" must use http:// or https://`)
+      }
+    } catch {
+      errors.push(`MCP tool "${tool.name}" has an invalid URL`)
+    }
+  }
+
+  const schedules = Array.isArray(template?.schedules) ? template.schedules : []
+  const usedPlaceholders = new Set()
+  for (let i = 0; i < schedules.length; i++) {
+    const s = schedules[i]
+    if (!s || typeof s.rrule !== 'string' || !s.rrule.trim()) {
+      errors.push(`schedules[${i}] is missing a valid rrule`)
+      continue
+    }
+    if (typeof s.prompt === 'string') {
+      for (const k of extractPlaceholders(s.prompt)) {
+        usedPlaceholders.add(k)
+      }
+      for (const hit of findHardcodedPathsInText(s.prompt)) {
+        hardcodedPaths.push({ file: `template.json#schedules[${i}].prompt`, line: hit.line, match: hit.match })
+      }
+    }
+  }
+
+  const avatarPath = join(templateDir, 'avatar.png')
+  if (existsSync(avatarPath) && lstatSync(avatarPath).isSymbolicLink()) {
+    errors.push('avatar.png must not be a symlink')
+  }
+
+  const dirsToScan = [{ root: join(templateDir, 'files'), prefix: 'files/' }]
+  const memSeedDir = join(templateDir, 'memory-seed')
+  if (isDirectoryPath(memSeedDir)) {
+    dirsToScan.push({ root: memSeedDir, prefix: 'memory-seed/' })
+  }
+
+  for (const { root, prefix } of dirsToScan) {
+    for (const item of listTreeFiles(root)) {
+      const label = `${prefix}${item.relPath}`
+      if (item.isSymlink) {
+        errors.push(`Symlink is not allowed in template: ${label}`)
+        continue
+      }
+      const name = item.relPath.split('/').pop() ?? ''
+      if (isSensitiveFileName(name)) {
+        errors.push(`Sensitive file is not allowed in template: ${label}`)
+        continue
+      }
+      const st = statSync(item.fullPath)
+      if (st.size > MAX_BOT_FILE_BYTES) {
+        errors.push(`File exceeds 2 MB limit: ${label}`)
+        continue
+      }
+      const buf = readFileSync(item.fullPath)
+      if (isProbablyUtf8Text(buf)) {
+        const text = buf.toString('utf8')
+        const secretHit = findSecretsInText(text)
+        if (secretHit) {
+          errors.push(`Potential secret detected in ${label} (${secretHit})`)
+        }
+        for (const k of extractPlaceholders(text)) {
+          usedPlaceholders.add(k)
+        }
+        for (const hit of findHardcodedPathsInText(text)) {
+          hardcodedPaths.push({ file: label, line: hit.line, match: hit.match })
+        }
+      }
+    }
+  }
+
+  for (const key of usedPlaceholders) {
+    if (!declaredKeys.has(key)) {
+      warnings.push(`Placeholder {{${key}}} appears in template files but is not declared in template.json variables`)
+    }
+  }
+  for (const key of declaredKeys) {
+    if (!usedPlaceholders.has(key)) {
+      warnings.push(`Variable "${key}" is declared in template.json but unused in files or schedules`)
+    }
+  }
+  if (hardcodedPaths.length > 0) {
+    warnings.push(
+      `Found ${hardcodedPaths.length} hardcoded host path(s); consider parameterizing them with {{variable}} placeholders`
+    )
+  }
+  if (includeMemorySeed && !isDirectoryPath(memSeedDir)) {
+    warnings.push('includeMemorySeed was requested, but this template has no memory-seed/ directory')
+  }
+
+  let resolvedVars = {}
+  if (vars !== null) {
+    const varResult = resolveTemplateVariables(variableDefs, vars)
+    resolvedVars = varResult.resolved
+    for (const missingKey of varResult.missing) {
+      errors.push(`Missing required variable "${missingKey}"`)
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    hardcodedPaths,
+    resolvedVars,
+    declaredKeys: [...declaredKeys],
+    template
+  }
+}
+
+/** Scans `<repoDir>/bots/<slug>/template.json` to list all available Bot Templates. */
+export function inspectTemplatesFolder(repoDir, localBotFolders = []) {
+  const botsDir = join(repoDir, 'bots')
+  if (!isDirectoryPath(botsDir)) {
+    return { templates: [], error: null }
+  }
+
+  const localSet = new Set(localBotFolders)
+  const templates = []
+  const parseErrors = []
+
+  for (const entry of readdirSync(botsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !VALID_BOT_FOLDER.test(entry.name)) {
+      continue
+    }
+    const dir = join(botsDir, entry.name)
+    if (!existsSync(join(dir, 'template.json'))) {
+      continue
+    }
+    const check = validateBotTemplate(dir)
+    if (!check.template) {
+      parseErrors.push(`bots/${entry.name}: ${check.errors.join('; ')}`)
+      continue
+    }
+    const t = check.template
+    const defaultFolder = t.bot?.defaultFolder ?? t.slug ?? entry.name
+    templates.push({
+      slug: entry.name,
+      templateDir: dir,
+      name: t.bot?.name ?? entry.name,
+      description: t.description ?? '',
+      defaultFolder,
+      agent: t.bot?.agent ?? 'claude',
+      model: t.bot?.launch?.model ?? null,
+      variables: Array.isArray(t.variables) ? t.variables : [],
+      requirements: {
+        agents: Array.isArray(t.requirements?.agents) ? t.requirements.agents : [t.bot?.agent ?? 'claude'],
+        clis: Array.isArray(t.requirements?.clis) ? t.requirements.clis : [],
+        notes: Array.isArray(t.requirements?.notes) ? t.requirements.notes : []
+      },
+      hasMemorySeed: isDirectoryPath(join(dir, 'memory-seed')) && countTreeFiles(join(dir, 'memory-seed')) > 0,
+      hasAvatarFile: Boolean(t.hasAvatarFile && existsSync(join(dir, 'avatar.png'))),
+      skillCount: countTreeFiles(join(dir, 'files', 'skills')),
+      toolCount: Array.isArray(t.tools) ? t.tools.length : 0,
+      scheduleCount: Array.isArray(t.schedules) ? t.schedules.length : 0,
+      existsLocally: localSet.has(defaultFolder),
+      valid: check.ok,
+      errors: check.errors,
+      warnings: check.warnings
+    })
+  }
+
+  templates.sort((a, b) => a.name.localeCompare(b.name))
+  return { templates, error: parseErrors.length > 0 ? parseErrors.join('；') : null }
+}
+
+function generatedBotHomeFiles(bot) {
+  const shellQuoting =
+    process.platform === 'win32'
+      ? "write an apostrophe as `''` in PowerShell or `'\\''` in Bash; cmd.exe has no single quotes, so use double quotes there"
+      : "write an apostrophe as `'\\''`"
+
+  return [
+    {
+      path: 'AGENTS.md',
+      text: [
+        `# ${bot.name}`,
+        '',
+        `You are ${bot.name}, a bot that runs in Orca. This folder is your home.`,
+        '',
+        '- SOUL.md says who you are and how you work. Change it only when your owner asks.',
+        '- MEMORY.md is your memory: one line per fact, details in memory/<topic>.md.',
+        `- Keep it current: date new lines, never store secrets. Remove or replace a line with \`orca bot memory forget --fact '<its words>'\` (single quotes, so the shell runs nothing in them; ${shellQuoting}); a line taken out any other way is put back.`,
+        '',
+        'Orca writes this file, CLAUDE.md and bot.json; edits to them are replaced.',
+        ''
+      ].join('\n')
+    },
+    { path: 'CLAUDE.md', text: '@AGENTS.md\n' },
+    {
+      path: 'bot.json',
+      text:
+        JSON.stringify(
+          {
+            id: bot.id,
+            name: bot.name,
+            agent: bot.agent,
+            avatar: bot.avatar ?? null,
+            members: Array.isArray(bot.members) ? bot.members : []
+          },
+          null,
+          2
+        ) + '\n'
+    }
+  ]
+}
+
+function normalizePathForCompare(p) {
+  return resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+function ensureSafeRelative(relPosix) {
+  const normalized = posix.normalize(relPosix)
+  if (!normalized || normalized.startsWith('..') || normalized.startsWith('/')) {
+    throw new Error(`Unsafe relative path in template: ${relPosix}`)
+  }
+  return normalized
+}
+
+/** Refuses to write through symlinks anywhere under dstRoot. */
+function assertNoSymlinkInTargetPath(dstRoot, relSegments) {
+  let cursor = dstRoot
+  for (const seg of relSegments) {
+    cursor = join(cursor, seg)
+    if (existsSync(cursor) && lstatSync(cursor).isSymbolicLink()) {
+      unlinkSync(cursor)
+    }
+  }
+}
+
+function copyTreeRendered(srcRoot, dstRoot, resolvedVars, declaredKeys) {
+  const writtenFiles = []
+  if (!isDirectoryPath(srcRoot)) {
+    return writtenFiles
+  }
+  for (const item of listTreeFiles(srcRoot)) {
+    if (item.isSymlink) {
+      continue
+    }
+    const safeRel = ensureSafeRelative(item.relPath)
+    const segments = safeRel.split('/')
+    const dstPath = join(dstRoot, ...segments)
+    assertNoSymlinkInTargetPath(dstRoot, segments)
+    mkdirSync(dirname(dstPath), { recursive: true })
+    const buf = readFileSync(item.fullPath)
+    if (isProbablyUtf8Text(buf) && declaredKeys.size > 0) {
+      const rendered = renderTemplateText(buf.toString('utf8'), resolvedVars, declaredKeys)
+      writeFileSync(dstPath, rendered, 'utf8')
+    } else {
+      writeFileSync(dstPath, buf)
+    }
+    writtenFiles.push(safeRel)
+  }
+  return writtenFiles
+}
+
+function copyTreeRawSafe(srcRoot, dstRoot) {
+  if (!isDirectoryPath(srcRoot)) {
+    return
+  }
+  for (const item of listTreeFiles(srcRoot)) {
+    if (item.isSymlink) {
+      continue
+    }
+    const safeRel = ensureSafeRelative(item.relPath)
+    const segments = safeRel.split('/')
+    const dstPath = join(dstRoot, ...segments)
+    assertNoSymlinkInTargetPath(dstRoot, segments)
+    mkdirSync(dirname(dstPath), { recursive: true })
+    copyFileSync(item.fullPath, dstPath)
+  }
+}
+
+function mergeRestoredBotTools(targetHome, portableTools) {
+  if (!Array.isArray(portableTools) || portableTools.length === 0) {
+    return
+  }
+  const orcaDir = join(targetHome, '.orca')
+  const toolsPath = join(orcaDir, 'bot-tools.json')
+  let existingServers = []
+  if (existsSync(toolsPath) && !lstatSync(toolsPath).isSymbolicLink()) {
+    try {
+      const parsed = JSON.parse(readFileSync(toolsPath, 'utf8'))
+      if (Array.isArray(parsed?.servers)) {
+        existingServers = parsed.servers
+      }
+    } catch {
+      existingServers = []
+    }
+  }
+
+  const existingNames = new Set(existingServers.map((s) => s?.name).filter(Boolean))
+  const additions = []
+  for (const tool of portableTools) {
+    if (!tool || typeof tool.name !== 'string' || typeof tool.url !== 'string' || existingNames.has(tool.name)) {
+      continue
+    }
+    try {
+      const cleanUrl = sanitizeHttpToolUrl(tool.url)
+      if (!cleanUrl) {
+        continue
+      }
+      additions.push({ name: tool.name, url: cleanUrl })
+      existingNames.add(tool.name)
+    } catch {
+      // Skip invalid URLs.
+    }
+  }
+  if (additions.length === 0) {
+    return
+  }
+  assertNoSymlinkInTargetPath(targetHome, ['.orca', 'bot-tools.json'])
+  mkdirSync(orcaDir, { recursive: true })
+  writeFileSync(toolsPath, JSON.stringify({ servers: [...existingServers, ...additions] }, null, 2) + '\n', 'utf8')
+}
+
+/**
+ * Instantiates or updates a Bot in the target Orca profile from a Bot Template v3 directory.
+ * Defaults to pure template (`includeMemorySeed: false`); supports `--folder`/`--name`/`--agent` for multi-instance.
+ * MUST only be called when Orca / orcad is NOT running (unless `dryRun: true`).
+ */
+export function applyBotTemplateToProfile(paths, templateDir, options = {}, driver = nodeSqliteDriver) {
+  const {
+    vars = {},
+    targetFolder: requestedFolder,
+    targetName: requestedName,
+    targetAgent: requestedAgent,
+    includeMemorySeed = false,
+    restoreAutomations = false,
+    dryRun = false
+  } = options
+
+  const validation = validateBotTemplate(templateDir, { vars, includeMemorySeed })
+  if (!validation.ok) {
+    throw new Error(`Template validation failed: ${validation.errors.join('; ')}`)
+  }
+
+  const template = validation.template
+  const portableBot = template.bot
+  const folder = requestedFolder?.trim() || portableBot.defaultFolder || template.slug
+  if (!VALID_BOT_FOLDER.test(folder)) {
+    throw new Error(`Invalid target bot folder "${folder}" (must match ${VALID_BOT_FOLDER})`)
+  }
+  const name = requestedName?.trim() || portableBot.name
+  const agent = requestedAgent?.trim() || portableBot.agent || 'claude'
+  const declaredKeys = new Set(validation.declaredKeys)
+  const resolvedVars = validation.resolvedVars
+
+  const snap = readProfileSnapshot(paths.dbPath, APPLY_DOMAINS, driver)
+  const allBots = mergeStoredBots(snap.values)
+  const existingIdx = allBots.findIndex((b) => b.folder === folder)
+  const targetHome = join(paths.botsRoot, folder)
+  const memSeedDir = join(templateDir, 'memory-seed')
+  const willInjectMemory = Boolean(includeMemorySeed && isDirectoryPath(memSeedDir) && countTreeFiles(memSeedDir) > 0)
+
+  const templateFilesList = listTreeFiles(join(templateDir, 'files'))
+    .filter((f) => !f.isSymlink)
+    .map((f) => f.relPath)
+  const memorySeedList = willInjectMemory
+    ? listTreeFiles(memSeedDir)
+        .filter((f) => !f.isSymlink)
+        .map((f) => f.relPath)
+    : []
+
+  const renderedSchedules = restoreAutomations
+    ? (Array.isArray(template.schedules) ? template.schedules : [])
+        .filter((s) => s && typeof s.rrule === 'string' && s.rrule.trim())
+        .map((s) => ({
+          ...s,
+          prompt: renderTemplateText(String(s.prompt ?? ''), resolvedVars, declaredKeys)
+        }))
+    : []
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      action: existingIdx >= 0 ? 'update' : 'create',
+      slug: template.slug,
+      folder,
+      name,
+      agent,
+      dbPath: paths.dbPath,
+      targetHome,
+      resolvedVars,
+      filesToWrite: templateFilesList,
+      memorySeedFilesToWrite: memorySeedList,
+      injectedMemorySeed: willInjectMemory,
+      schedulesToAdd: renderedSchedules.map((s) => ({ name: s.name, rrule: s.rrule, paused: true })),
+      requirements: template.requirements ?? { agents: [agent], clis: [], notes: [] },
+      warnings: validation.warnings
+    }
+  }
+
+  let backupPath = null
+  if (existsSync(paths.dbPath)) {
+    const { backupDir, backupDb } = backupProfileDatabase(paths.dbPath, paths.profileDir)
+    mkdirSync(backupDir, { recursive: true })
+    copyFileSync(paths.dbPath, backupDb)
+    for (const suffix of ['-wal', '-shm']) {
+      if (existsSync(`${paths.dbPath}${suffix}`)) {
+        copyFileSync(`${paths.dbPath}${suffix}`, `${backupDb}${suffix}`)
+      }
+    }
+    backupPath = backupDb
+  }
+
+  const projectGroups = Array.isArray(snap.values.projectGroups) ? structuredClone(snap.values.projectGroups) : []
+  const folderWorkspaces = Array.isArray(snap.values.folderWorkspaces)
+    ? structuredClone(snap.values.folderWorkspaces)
+    : []
+  const automations = Array.isArray(snap.values.automations) ? structuredClone(snap.values.automations) : []
+
+  const now = Date.now()
+  const rollbackDir = mkdtempSync(join(tmpdir(), 'orca-bot-rollback-'))
+  const existedBefore = existsSync(targetHome)
+  let restoredAutomations = 0
+
+  try {
+    if (existedBefore) {
+      const savedCopy = join(rollbackDir, folder)
+      mkdirSync(savedCopy, { recursive: true })
+      copyTreeRawSafe(targetHome, savedCopy)
+    }
+
+    mkdirSync(paths.botsRoot, { recursive: true })
+    let botsGroup = projectGroups.find(
+      (g) => typeof g?.parentPath === 'string' && normalizePathForCompare(g.parentPath) === normalizePathForCompare(paths.botsRoot)
+    )
+    if (!botsGroup) {
+      botsGroup = {
+        id: randomUUID(),
+        name: 'Bots',
+        parentPath: paths.botsRoot,
+        parentHostId: 'local',
+        isHidden: true,
+        isCollapsed: false,
+        sortOrder: projectGroups.length,
+        createdAt: now,
+        updatedAt: now
+      }
+      projectGroups.push(botsGroup)
+    }
+
+    mkdirSync(targetHome, { recursive: true })
+    mkdirSync(join(targetHome, 'memory'), { recursive: true })
+
+    // Clean stale skills on update so removed skills do not linger.
+    const targetSkillsDir = join(targetHome, 'skills')
+    if (existsSync(targetSkillsDir)) {
+      rmSync(targetSkillsDir, { recursive: true, force: true })
+    }
+
+    // Write rendered pure template files (SOUL.md, skills/**).
+    copyTreeRendered(join(templateDir, 'files'), targetHome, resolvedVars, declaredKeys)
+
+    // Inject optional memory-seed ONLY when explicitly requested; otherwise leave existing memory intact or create fresh MEMORY.md.
+    if (willInjectMemory) {
+      const targetMemDir = join(targetHome, 'memory')
+      rmSync(targetMemDir, { recursive: true, force: true })
+      mkdirSync(targetMemDir, { recursive: true })
+      const targetMemFile = join(targetHome, 'MEMORY.md')
+      if (existsSync(targetMemFile)) {
+        rmSync(targetMemFile, { force: true })
+      }
+      copyTreeRendered(memSeedDir, targetHome, resolvedVars, declaredKeys)
+    } else if (!existedBefore && !existsSync(join(targetHome, 'MEMORY.md'))) {
+      writeFileSync(join(targetHome, 'MEMORY.md'), '# Memory\n', 'utf8')
+    }
+
+    // Handle avatar.png safely.
+    const srcAvatar = join(templateDir, 'avatar.png')
+    const dstAvatar = join(targetHome, 'avatar.png')
+    if (template.hasAvatarFile && existsSync(srcAvatar) && !lstatSync(srcAvatar).isSymbolicLink()) {
+      assertNoSymlinkInTargetPath(targetHome, ['avatar.png'])
+      copyFileSync(srcAvatar, dstAvatar)
+    } else if (!template.hasAvatarFile && existsSync(dstAvatar)) {
+      rmSync(dstAvatar, { force: true })
+    }
+
+    mergeRestoredBotTools(targetHome, template.tools)
+
+    let savedBot
+    if (existingIdx >= 0) {
+      const prev = { ...allBots[existingIdx] }
+      for (const field of CLEARABLE_PORTABLE_BOT_FIELDS) {
+        if (portableBot[field] === undefined) {
+          delete prev[field]
+        } else {
+          prev[field] = portableBot[field]
+        }
+      }
+      let fwIdx = folderWorkspaces.findIndex((w) => w.id === prev.folderWorkspaceId)
+      if (fwIdx < 0) {
+        const newFwId = prev.folderWorkspaceId || randomUUID()
+        folderWorkspaces.push({
+          id: newFwId,
+          projectGroupId: botsGroup.id,
+          name,
+          folderPath: targetHome,
+          connectionId: null,
+          creatorProvenance: { kind: 'host' },
+          linkedTask: null,
+          linkedTaskSourceContext: null,
+          comment: '',
+          isArchived: false,
+          isUnread: false,
+          isPinned: false,
+          sortOrder: now,
+          createdWithAgent: agent,
+          lastActivityAt: 0,
+          createdAt: now,
+          updatedAt: now
+        })
+        prev.folderWorkspaceId = newFwId
+      } else {
+        folderWorkspaces[fwIdx] = {
+          ...folderWorkspaces[fwIdx],
+          name,
+          folderPath: targetHome,
+          updatedAt: now
+        }
+      }
+      savedBot = {
+        ...prev,
+        name,
+        agent,
+        avatar: portableBot.avatar !== undefined ? portableBot.avatar : prev.avatar,
+        notifications: portableBot.notifications ?? prev.notifications,
+        updatedAt: now
+      }
+      allBots[existingIdx] = savedBot
+    } else {
+      const botId = randomUUID()
+      const folderWorkspaceId = randomUUID()
+      folderWorkspaces.push({
+        id: folderWorkspaceId,
+        projectGroupId: botsGroup.id,
+        name,
+        folderPath: targetHome,
+        connectionId: null,
+        creatorProvenance: { kind: 'host' },
+        linkedTask: null,
+        linkedTaskSourceContext: null,
+        comment: '',
+        isArchived: false,
+        isUnread: false,
+        isPinned: false,
+        sortOrder: now,
+        createdWithAgent: agent,
+        lastActivityAt: 0,
+        createdAt: now,
+        updatedAt: now
+      })
+      // IMPORTANT: omit `firstRun` completely (Orca's BotSchema requires `z.literal(true).optional()`, rejecting `false`).
+      savedBot = {
+        id: botId,
+        name,
+        hostId: 'local',
+        folder,
+        folderWorkspaceId,
+        agent,
+        avatar: portableBot.avatar ?? null,
+        ...(portableBot.avatarColor !== undefined ? { avatarColor: portableBot.avatarColor } : {}),
+        ...(portableBot.avatarOutfit !== undefined ? { avatarOutfit: portableBot.avatarOutfit } : {}),
+        ...(portableBot.launch !== undefined ? { launch: portableBot.launch } : {}),
+        ...(portableBot.permissionMode !== undefined ? { permissionMode: portableBot.permissionMode } : {}),
+        ...(portableBot.sidebarOrder !== undefined ? { sidebarOrder: portableBot.sidebarOrder } : {}),
+        paused: false,
+        notifications: portableBot.notifications ?? {
+          needsPermission: true,
+          taskComplete: true,
+          couldNotFinish: true
+        },
+        members: [],
+        slack: null,
+        linear: null,
+        github: null,
+        chatSessionId: null,
+        createdAt: now,
+        updatedAt: now
+      }
+      allBots.push(savedBot)
+    }
+
+    for (const file of generatedBotHomeFiles(savedBot)) {
+      assertNoSymlinkInTargetPath(targetHome, [file.path])
+      writeFileSync(join(targetHome, file.path), file.text, 'utf8')
+    }
+
+    if (renderedSchedules.length > 0) {
+      const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+      for (const item of renderedSchedules) {
+        const alreadyExists = automations.some(
+          (a) =>
+            a?.bot?.botId === savedBot.id &&
+            a.name === item.name &&
+            a.rrule === item.rrule &&
+            a.prompt === item.prompt
+        )
+        if (alreadyExists) {
+          continue
+        }
+        automations.push({
+          id: randomUUID(),
+          name: item.name,
+          prompt: item.prompt,
+          precheck: null,
+          agentId: item.agentId || savedBot.agent,
+          ...(item.surface ? { surface: item.surface } : {}),
+          ...(item.launchPreferences !== undefined ? { launchPreferences: item.launchPreferences } : {}),
+          ...(item.launchSetup !== undefined ? { launchSetup: item.launchSetup } : {}),
+          ...(item.extraAgentArgs ? { extraAgentArgs: item.extraAgentArgs } : {}),
+          runContext: null,
+          sourceContext: null,
+          bot: { botId: savedBot.id },
+          projectId: '',
+          executionTargetType: 'local',
+          executionTargetId: 'local',
+          schedulerOwner: 'local_host_service',
+          workspaceMode: 'existing',
+          workspaceId: `folder:${savedBot.folderWorkspaceId}`,
+          baseBranch: null,
+          reuseSession: false,
+          timezone: item.timezoneExplicit && item.timezone ? item.timezone : localTz,
+          ...(item.timezoneExplicit ? { timezoneExplicit: true } : {}),
+          rrule: item.rrule,
+          dtstart: now,
+          enabled: false,
+          nextRunAt: now,
+          missedRunPolicy: 'run_once_within_grace',
+          missedRunGraceMinutes: item.missedRunGraceMinutes ?? 720,
+          createdAt: now,
+          updatedAt: now
+        })
+        restoredAutomations += 1
+      }
+    }
+
+    const partitioned = partitionStoredBots(allBots)
+    const { revision } = driver.writeDocuments(paths.dbPath, {
+      bots: partitioned.bots,
+      botsNewerAgents: partitioned.botsNewerAgents,
+      botOrder: partitioned.botOrder,
+      projectGroups,
+      folderWorkspaces,
+      automations
+    })
+
+    return {
+      dryRun: false,
+      action: existingIdx >= 0 ? 'update' : 'create',
+      slug: template.slug,
+      folder,
+      name,
+      agent,
+      botId: savedBot.id,
+      targetHome,
+      injectedMemorySeed: willInjectMemory,
+      restoredAutomations,
+      backupPath,
+      revision,
+      requirements: template.requirements ?? { agents: [agent], clis: [], notes: [] }
+    }
+  } catch (error) {
+    try {
+      rmSync(targetHome, { recursive: true, force: true })
+      if (existedBefore) {
+        mkdirSync(targetHome, { recursive: true })
+        copyTreeRawSafe(join(rollbackDir, folder), targetHome)
+      }
+    } catch {
+      // Preserve original failure as primary error.
+    }
+    throw error
+  } finally {
+    rmSync(rollbackDir, { recursive: true, force: true })
+  }
+}
+
+/** Expands leading `~` or `~/` into the current user's home directory. */
+export function expandLocalPath(rawPath, home = homedir()) {
+  const trimmed = String(rawPath ?? '').trim()
+  if (!trimmed) {
+    return join(home, '.orca-profile-sync', 'repo')
+  }
+  if (trimmed === '~') {
+    return home
+  }
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(home, trimmed.slice(2))
+  }
+  return resolve(trimmed)
+}
+
+function sanitizeShellValue(value, label) {
+  const str = String(value ?? '').replace(/[\r\n]+/g, ' ').trim()
+  if (!str) {
+    throw new Error(`${label} cannot be empty`)
+  }
+  return str
+}
+
+function assertSafeGitArg(value, label) {
+  const str = sanitizeShellValue(value, label)
+  if (str.startsWith('-')) {
+    throw new Error(`${label} must not start with "-": ${str}`)
+  }
+  return str
+}
+
+function quoteShellArg(value, plat = process.platform) {
+  const str = String(value ?? '').replace(/[\r\n]+/g, ' ')
+  if (plat === 'win32') {
+    return `'${str.replace(/'/g, "''")}'`
+  }
+  return `'${str.replace(/'/g, `'\\''`)}'`
+}
+
+export function buildExportGitCommands({
+  repoDir,
+  repoUrl = '',
+  branch = 'main',
+  commitMessage = '',
+  platformName = process.platform
+}) {
+  const safeBranch = assertSafeGitArg(branch || 'main', 'Git branch')
+  const safeUrl = repoUrl.trim() ? assertSafeGitArg(repoUrl.trim(), 'Repository URL') : ''
+  const qDir = quoteShellArg(repoDir, platformName)
+  const qBranch = quoteShellArg(safeBranch, platformName)
+  const msg = sanitizeShellValue(commitMessage || `Update Orca Bot templates (${new Date().toISOString().slice(0, 10)})`, 'Commit message')
+  const qMsg = quoteShellArg(msg, platformName)
+  const lines = [`cd ${qDir}`]
+
+  if (!existsSync(join(repoDir, '.git'))) {
+    lines.push(`git init -b ${qBranch}`)
+    if (safeUrl) {
+      lines.push(`git remote add origin ${quoteShellArg(safeUrl, platformName)}`)
+    }
+  } else if (safeUrl) {
+    const qUrl = quoteShellArg(safeUrl, platformName)
+    lines.push(
+      platformName === 'win32'
+        ? `git remote set-url origin ${qUrl}; if ($LASTEXITCODE -ne 0) { git remote add origin ${qUrl} }`
+        : `git remote set-url origin ${qUrl} || git remote add origin ${qUrl}`
+    )
+    lines.push(`git checkout -B ${qBranch}`)
+  }
+
+  lines.push('git status -s')
+  lines.push('git add -A')
+  lines.push(`git commit -m ${qMsg}`)
+  if (safeUrl || existsSync(join(repoDir, '.git'))) {
+    lines.push(`git push -u origin ${qBranch}`)
+  } else {
+    lines.push('# 先填写你的私有 Git 仓库地址后再执行：')
+    lines.push(`# git remote add origin <your-private-repo-url> && git push -u origin ${qBranch}`)
+  }
+  return lines.join('\n')
+}
+
+export function buildPullGitCommands({
+  repoDir,
+  repoUrl = '',
+  branch = 'main',
+  hasGitDir = false,
+  platformName = process.platform
+}) {
+  const safeBranch = assertSafeGitArg(branch || 'main', 'Git branch')
+  const safeUrl = repoUrl.trim() ? assertSafeGitArg(repoUrl.trim(), 'Repository URL') : ''
+  const qDir = quoteShellArg(repoDir, platformName)
+  const qBranch = quoteShellArg(safeBranch, platformName)
+
+  if (hasGitDir) {
+    const lines = [`cd ${qDir}`]
+    if (safeUrl) {
+      const qUrl = quoteShellArg(safeUrl, platformName)
+      lines.push(
+        platformName === 'win32'
+          ? `git remote set-url origin ${qUrl}; if ($LASTEXITCODE -ne 0) { git remote add origin ${qUrl} }`
+          : `git remote set-url origin ${qUrl} || git remote add origin ${qUrl}`
+      )
+    }
+    lines.push(`git fetch origin ${qBranch}`)
+    lines.push(`git checkout -B ${qBranch} origin/${safeBranch}`)
+    return lines.join('\n')
+  }
+
+  if (safeUrl) {
+    return `git clone -b ${qBranch} -- ${quoteShellArg(safeUrl, platformName)} ${qDir}`
+  }
+
+  return `# 请先配置私有 Git 仓库地址，或手动执行：\ngit clone -b ${qBranch} -- <your-private-repo-url> ${qDir}`
+}

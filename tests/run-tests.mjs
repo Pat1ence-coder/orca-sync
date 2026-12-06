@@ -1,659 +1,708 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync
-} from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { hashPayload, nodeSqliteDriver, resolveOrcaPaths } from '../worker/orca-store.mjs'
-import { resolveRelaunchTarget, runOfflineApply } from '../worker/offline-apply.mjs'
+import { fileURLToPath } from 'node:url'
 import {
-  applyBotPlanToProfile,
+  detectRunningOrca,
+  hashPayload,
+  nodeSqliteDriver,
+  resolveOrcaBotsRoot,
+  resolveOrcaPaths,
+  resolveOrcaUserDataPath
+} from '../skills/orca-migrate/scripts/orca-store.mjs'
+import {
+  applySettingsBundleToProfile,
+  exportSettingsBundle,
+  validateSettingsBundle
+} from '../skills/orca-migrate/scripts/settings-core.mjs'
+import {
+  applyBotTemplateToProfile,
   buildExportGitCommands,
   buildPullGitCommands,
   expandLocalPath,
-  exportBotsToFolder,
+  exportBotTemplate,
+  findHardcodedPathsInText,
   findSecretsInText,
-  inspectBackupFolder,
+  inspectTemplatesFolder,
   listLocalBots,
-  sanitizeScheduleForExport
-} from '../worker/sync-core.mjs'
+  partitionStoredBots,
+  renderTemplateText,
+  validateBotTemplate
+} from '../skills/orca-migrate/scripts/template-core.mjs'
+import { resolveRelaunchTarget, runOfflineApply } from '../worker/offline-apply.mjs'
 
-const hasNativeSqlite = (() => {
-  try {
-    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('node:sqlite') : null
-    return Boolean(mod && typeof mod.DatabaseSync === 'function')
-  } catch {
-    return false
-  }
-})()
-
-const pythonHelper = {
-  _py(script, payload) {
-    const out = execFileSync('python3', ['-c', script], {
-      input: JSON.stringify(payload),
-      encoding: 'utf8'
-    })
-    return JSON.parse(out)
-  },
-
-  initDb(dbPath, profileId, revision, documents) {
-    this._py(
-      `
-import hashlib, json, sqlite3, sys, time
-req = json.loads(sys.stdin.read())
-conn = sqlite3.connect(req["dbPath"])
-conn.execute("PRAGMA journal_mode=WAL")
-conn.executescript("""
-CREATE TABLE IF NOT EXISTS profile_state_meta (
-  key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS profile_state_documents (
-  domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL,
-  domain_version INTEGER NOT NULL, revision INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL
-);
-""")
-conn.execute("INSERT OR REPLACE INTO profile_state_meta (key, value) VALUES ('profile_id', ?)", (req["profileId"],))
-conn.execute("INSERT OR REPLACE INTO profile_state_meta (key, value) VALUES ('revision', ?)", (str(req["revision"]),))
-now = int(time.time() * 1000)
-for domain, val in req["documents"].items():
-    payload = json.dumps(val, separators=(",", ":"))
-    h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    conn.execute(
-        "INSERT OR REPLACE INTO profile_state_documents (domain, payload, domain_version, revision, updated_at, content_hash) VALUES (?, ?, 1, ?, ?, ?)",
-        (domain, payload, req["revision"], now, h),
-    )
-conn.commit()
-conn.close()
-print("{}")
-`,
-      { dbPath, profileId, revision, documents }
-    )
-  },
-
-  inspectAllRows(dbPath) {
-    return this._py(
-      `
-import json, sqlite3, sys
-req = json.loads(sys.stdin.read())
-conn = sqlite3.connect(f"file:{req['dbPath']}?mode=ro", uri=True)
-meta = dict(conn.execute("SELECT key, value FROM profile_state_meta").fetchall())
-docs = {
-    d: {"payload": p, "domainVersion": dv, "revision": r, "updatedAt": u, "contentHash": h}
-    for d, p, dv, r, u, h in conn.execute(
-        "SELECT domain, payload, domain_version, revision, updated_at, content_hash FROM profile_state_documents"
-    ).fetchall()
-}
-conn.close()
-print(json.dumps({"meta": meta, "docs": docs}))
-`,
-      { dbPath }
-    )
-  },
-
-  readDocuments(dbPath, domains) {
-    return this._py(
-      `
-import json, sqlite3, sys
-req = json.loads(sys.stdin.read())
-conn = sqlite3.connect(f"file:{req['dbPath']}?mode=ro", uri=True)
-row = conn.execute("SELECT value FROM profile_state_meta WHERE key = 'revision'").fetchone()
-rev = int(row[0]) if row else 0
-placeholders = ",".join("?" for _ in req["domains"])
-rows = conn.execute(f"SELECT domain, payload FROM profile_state_documents WHERE domain IN ({placeholders})", req["domains"]).fetchall()
-conn.close()
-print(json.dumps({"revision": rev, "values": {d: json.loads(p) for d, p in rows}}))
-`,
-      { dbPath, domains }
-    )
-  },
-
-  writeDocuments(dbPath, entries) {
-    return this._py(
-      `
-import hashlib, json, sqlite3, sys, time
-req = json.loads(sys.stdin.read())
-conn = sqlite3.connect(req["dbPath"], timeout=5.0)
-conn.execute("BEGIN IMMEDIATE")
-row = conn.execute("SELECT value FROM profile_state_meta WHERE key = 'revision'").fetchone()
-next_rev = (int(row[0]) if row else 0) + 1
-now = int(time.time() * 1000)
-for domain, val in req["entries"].items():
-    if val is None:
-        conn.execute("DELETE FROM profile_state_documents WHERE domain = ?", (domain,))
-    else:
-        payload = json.dumps(val, separators=(",", ":"))
-        h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        conn.execute(
-            """INSERT INTO profile_state_documents (domain, payload, domain_version, revision, updated_at, content_hash)
-               VALUES (?, ?, 1, ?, ?, ?)
-               ON CONFLICT(domain) DO UPDATE SET
-                 payload = excluded.payload,
-                 domain_version = excluded.domain_version,
-                 revision = excluded.revision,
-                 updated_at = excluded.updated_at,
-                 content_hash = excluded.content_hash""",
-            (domain, payload, next_rev, now, h),
-        )
-conn.execute(
-    "INSERT INTO profile_state_meta (key, value) VALUES ('revision', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    (str(next_rev),),
+const ROOT_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..')
+const CLI_WRAPPER = join(ROOT_DIR, 'skills', 'orca-migrate', 'scripts', 'orca-bot-sync')
+const CLI_SCRIPT = join(ROOT_DIR, 'skills', 'orca-migrate', 'scripts', 'cli.mjs')
+const HAS_NODE_SQLITE = Boolean(
+  typeof process.getBuiltinModule === 'function' && process.getBuiltinModule('node:sqlite')?.DatabaseSync
 )
-conn.commit()
-conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-conn.close()
-print(json.dumps({"revision": next_rev}))
-`,
-      { dbPath, entries }
-    )
+
+const pythonSqliteDriver = {
+  readDocuments(dbPath, domains) {
+    const script = `
+import json, sqlite3, sys
+db_path, domains_json = sys.argv[1], sys.argv[2]
+domains = json.loads(domains_json)
+conn = sqlite3.connect(db_path)
+try:
+    cur = conn.cursor()
+    row = cur.execute("SELECT value FROM profile_state_meta WHERE key = 'revision'").fetchone()
+    rev = int(row[0]) if row else 0
+    placeholders = ",".join("?" for _ in domains)
+    rows = cur.execute(f"SELECT domain, payload FROM profile_state_documents WHERE domain IN ({placeholders})", domains).fetchall()
+    values = {d: json.loads(p) for d, p in rows}
+    print(json.dumps({"revision": rev, "values": values}))
+finally:
+    conn.close()
+`
+    return JSON.parse(execFileSync('python3', ['-c', script, dbPath, JSON.stringify(domains)], { encoding: 'utf8' }))
+  },
+  writeDocuments(dbPath, entries) {
+    const script = `
+import hashlib, json, sqlite3, sys, time
+db_path, entries_json = sys.argv[1], sys.argv[2]
+entries = json.loads(entries_json)
+conn = sqlite3.connect(db_path)
+try:
+    cur = conn.cursor()
+    cur.execute("BEGIN IMMEDIATE")
+    row = cur.execute("SELECT value FROM profile_state_meta WHERE key = 'revision'").fetchone()
+    next_rev = (int(row[0]) if row else 0) + 1
+    now = int(time.time() * 1000)
+    for domain, value in entries.items():
+        if value is None:
+            cur.execute("DELETE FROM profile_state_documents WHERE domain = ?", (domain,))
+            continue
+        payload = json.dumps(value, separators=(",", ":"))
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        cur.execute("""
+            INSERT INTO profile_state_documents (domain, payload, domain_version, revision, updated_at, content_hash)
+            VALUES (?, ?, 1, ?, ?, ?)
+            ON CONFLICT(domain) DO UPDATE SET
+              payload = excluded.payload,
+              domain_version = excluded.domain_version,
+              revision = excluded.revision,
+              updated_at = excluded.updated_at,
+              content_hash = excluded.content_hash
+        """, (domain, payload, next_rev, now, digest))
+    cur.execute("""
+        INSERT INTO profile_state_meta (key, value) VALUES ('revision', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    """, (str(next_rev),))
+    conn.commit()
+    print(json.dumps({"revision": next_rev}))
+finally:
+    conn.close()
+`
+    return JSON.parse(execFileSync('python3', ['-c', script, dbPath, JSON.stringify(entries)], { encoding: 'utf8' }))
   }
 }
 
-const activeDriver = hasNativeSqlite ? nodeSqliteDriver : pythonHelper
-console.log(`Running tests with SQLite driver: ${hasNativeSqlite ? 'native node:sqlite' : 'python3 sqlite3 fallback'}`)
+const activeDriver = HAS_NODE_SQLITE ? nodeSqliteDriver : pythonSqliteDriver
 
-async function testSecretScannerAndSchedules() {
-  assert.ok(findSecretsInText('Authorization: Bearer some-secret-token'))
-  assert.ok(findSecretsInText('accessToken = abcdef123456'))
-  assert.ok(findSecretsInText('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123'))
-  assert.ok(findSecretsInText('https://user:pass123@example.com/mcp'))
-  assert.equal(findSecretsInText('# Scout\nAlways verify claims with experiments.'), null)
-
-  // Real recurring schedule preserved; one-shot and event-triggered automations dropped.
-  const ok = sanitizeScheduleForExport({
-    name: 'Morning Digest',
-    prompt: 'Summarize overnight issues',
-    rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0',
-    timezone: 'Asia/Shanghai',
-    timezoneExplicit: true,
-    agentId: 'antigravity',
-    bot: { botId: 'b1', chat: { sessionId: 'secret-sess' }, resultsTo: { kind: 'slack-channel', channelId: 'C123' } }
-  })
-  assert.equal(ok.rrule, 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0')
-  assert.equal(ok.timezone, 'Asia/Shanghai')
-  assert.equal('bot' in ok, false)
-  assert.equal(sanitizeScheduleForExport({ name: 'Wait', prompt: 'x', rrule: 'FREQ=DAILY;COUNT=0', once: { by: 123 } }), null)
-  assert.equal(
-    sanitizeScheduleForExport({ name: 'PR Hook', prompt: 'x', rrule: 'FREQ=DAILY', on: [{ source: 'github', event: 'pr.opened' }] }),
-    null
-  )
-  console.log('PASS: bot-text-scan rules & Orca schedule sanitization')
+function initProfileDb(dbPath, docs) {
+  mkdirSync(join(dbPath, '..'), { recursive: true })
+  if (HAS_NODE_SQLITE) {
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite')
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('PRAGMA journal_mode = WAL')
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS profile_state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS profile_state_documents (
+          domain TEXT PRIMARY KEY,
+          payload TEXT NOT NULL,
+          domain_version INTEGER NOT NULL,
+          revision INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          content_hash TEXT NOT NULL
+        );
+      `)
+      db.prepare("INSERT OR REPLACE INTO profile_state_meta (key, value) VALUES ('revision', '10')").run()
+      const stmt = db.prepare(`
+        INSERT OR REPLACE INTO profile_state_documents
+        (domain, payload, domain_version, revision, updated_at, content_hash)
+        VALUES (?, ?, 1, 10, ?, ?)
+      `)
+      const now = Date.now()
+      for (const [domain, value] of Object.entries(docs)) {
+        const payload = JSON.stringify(value)
+        stmt.run(domain, payload, now, hashPayload(payload))
+      }
+    } finally {
+      db.close()
+    }
+    return
+  }
+  const script = `
+import hashlib, json, sqlite3, sys, time
+db_path, docs_json = sys.argv[1], sys.argv[2]
+docs = json.loads(docs_json)
+conn = sqlite3.connect(db_path)
+try:
+    cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode = WAL")
+    cur.execute("CREATE TABLE IF NOT EXISTS profile_state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS profile_state_documents (
+            domain TEXT PRIMARY KEY,
+            payload TEXT NOT NULL,
+            domain_version INTEGER NOT NULL,
+            revision INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            content_hash TEXT NOT NULL
+        )
+    """)
+    cur.execute("INSERT OR REPLACE INTO profile_state_meta (key, value) VALUES ('revision', '10')")
+    now = int(time.time() * 1000)
+    for domain, value in docs.items():
+        payload = json.dumps(value, separators=(",", ":"))
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        cur.execute("""
+            INSERT OR REPLACE INTO profile_state_documents
+            (domain, payload, domain_version, revision, updated_at, content_hash)
+            VALUES (?, ?, 1, 10, ?, ?)
+        """, (domain, payload, now, digest))
+    conn.commit()
+finally:
+    conn.close()
+`
+  execFileSync('python3', ['-c', script, dbPath, JSON.stringify(docs)])
 }
 
-async function testGitCommandGeneratorsAndPathResolution() {
-  // PowerShell single-quote safety against $var, $(...), backticks, and newlines
-  const winExport = buildExportGitCommands({
-    repoDir: 'C:\\Users\\alice\\.orca-profile-sync\\repo',
-    repoUrl: 'git@github.com:alice/my-orca-bots.git',
-    branch: 'main',
-    commitMessage: "fix `$HOME $(whoami)\nline2",
-    hasGitDir: true,
-    plat: 'win32'
-  })
-  assert.ok(winExport.includes("git commit -m 'fix `$HOME $(whoami) line2'"), 'PowerShell must single-quote literals')
-  assert.ok(winExport.includes("git checkout -B 'main'"))
-  assert.ok(winExport.includes('if ($LASTEXITCODE -ne 0)'))
+function makeFakeHost(rootDir, { profileId = 'local-default', bots = [], botsNewerAgents = [], botOrder = null, automations = [], settings = null } = {}) {
+  const userDataPath = join(rootDir, 'user-data')
+  const profileDir = join(userDataPath, 'profiles', profileId)
+  const dbPath = join(profileDir, 'profile-state.db')
+  const botsRoot = join(userDataPath, 'bots')
+  mkdirSync(profileDir, { recursive: true })
+  mkdirSync(botsRoot, { recursive: true })
+  writeFileSync(join(userDataPath, 'orca-profile-index.json'), JSON.stringify({ activeProfileId: profileId }), 'utf8')
+  const docs = {
+    schemaVersion: 1,
+    bots,
+    ...(botsNewerAgents.length > 0 ? { botsNewerAgents } : {}),
+    ...(botOrder ? { botOrder } : {}),
+    projectGroups: [],
+    folderWorkspaces: [],
+    automations,
+    ...(settings ? { settings } : {})
+  }
+  initProfileDb(dbPath, docs)
+  return { userDataPath, profileId, profileDir, dbPath, botsRoot }
+}
 
-  // Reject leading-dash option injection
-  assert.throws(() =>
-    buildPullGitCommands({ repoDir: '/tmp/r', repoUrl: '--upload-pack=evil', branch: 'main', hasGitDir: false })
-  )
-  assert.throws(() =>
-    buildExportGitCommands({ repoDir: '/tmp/r', repoUrl: 'git@x:y.git', branch: '-evil', hasGitDir: false })
-  )
+const work = mkdtempSync(join(tmpdir(), 'orca-migrate-test-'))
+console.log(`Using SQLite driver: ${HAS_NODE_SQLITE ? 'node:sqlite (native)' : 'python3 sqlite3 fallback'}`)
 
-  // Tilde expansion
-  assert.equal(expandLocalPath('~/my-bots', '/home/alice'), '/home/alice/my-bots')
+try {
+  // 1. Cross-platform paths, Linux ~/.orca & XDG_DATA_HOME, botsRoot, and live process detection
+  {
+    const fakeHome = join(work, 'linux-home')
+    mkdirSync(join(fakeHome, '.config', 'Orca'), { recursive: true }) // empty dir should NOT shadow ~/.orca
+    mkdirSync(join(fakeHome, '.orca', 'profiles'), { recursive: true })
+    assert.equal(resolveOrcaUserDataPath({}, 'linux', fakeHome), join(fakeHome, '.orca'))
 
-  // Custom ORCA_USER_DATA_PATH derives botsRoot under userData/bots
-  const customPaths = resolveOrcaPaths({
-    env: { ORCA_USER_DATA_PATH: '/opt/custom-orca-data' },
-    platform: 'linux',
-    home: '/home/alice'
-  })
-  assert.equal(customPaths.botsRoot, '/opt/custom-orca-data/bots')
+    const xdgHome = join(work, 'xdg-home')
+    mkdirSync(join(xdgHome, 'xdg-data', 'Orca', 'profiles'), { recursive: true })
+    assert.equal(
+      resolveOrcaUserDataPath({ XDG_DATA_HOME: join(xdgHome, 'xdg-data') }, 'linux', xdgHome),
+      join(xdgHome, 'xdg-data', 'Orca')
+    )
+    assert.equal(
+      resolveOrcaBotsRoot(join(xdgHome, 'xdg-data', 'Orca'), { XDG_DATA_HOME: join(xdgHome, 'xdg-data') }, 'linux', xdgHome),
+      join(xdgHome, '.orca', 'bots')
+    )
+    assert.equal(resolveOrcaBotsRoot('/tmp/custom-orca-dir', {}, 'linux', fakeHome), '/tmp/custom-orca-dir/bots')
+    assert.equal(expandLocalPath('~/my-bots', '/home/tester'), '/home/tester/my-bots')
 
-  // Linux empty ~/.config/Orca must not shadow ~/.orca that actually holds profiles
-  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-path-test-'))
-  try {
-    mkdirSync(join(tmpHome, '.config', 'Orca'), { recursive: true })
-    mkdirSync(join(tmpHome, '.orca', 'profiles'), { recursive: true })
-    const resolved = resolveOrcaPaths({
-      home: tmpHome,
-      platform: 'linux',
-      env: { XDG_CONFIG_HOME: join(tmpHome, '.config') }
-    })
-    assert.equal(resolved.userDataPath, join(tmpHome, '.orca'))
-    assert.equal(resolved.botsRoot, join(tmpHome, '.orca', 'bots'))
-  } finally {
-    rmSync(tmpHome, { recursive: true, force: true })
+    // Live process detection (orcad.lock and orca-runtime.json)
+    const procDir = join(work, 'proc-check')
+    mkdirSync(procDir, { recursive: true })
+    assert.equal(detectRunningOrca(procDir).running, false)
+    writeFileSync(join(procDir, 'orca-runtime.json'), JSON.stringify({ pid: process.pid }), 'utf8')
+    assert.deepEqual(
+      { running: detectRunningOrca(procDir).running, kind: detectRunningOrca(procDir).kind, pid: detectRunningOrca(procDir).pid },
+      { running: true, kind: 'desktop', pid: process.pid }
+    )
+    writeFileSync(join(procDir, 'orcad.lock'), JSON.stringify({ pid: process.pid, role: 'orcad' }), 'utf8')
+    assert.equal(detectRunningOrca(procDir).kind, 'orcad')
+    writeFileSync(join(procDir, 'orcad.lock'), JSON.stringify({ pid: 999999999 }), 'utf8')
+    writeFileSync(join(procDir, 'orca-runtime.json'), JSON.stringify({ pid: 999999999 }), 'utf8')
+    assert.equal(detectRunningOrca(procDir).running, false)
+    console.log('✓ Test 1 passed: cross-platform paths & live Orca/orcad detection')
   }
 
-  // Relaunch target: returns null for bare node (headless orcad)
-  assert.equal(resolveRelaunchTarget('/home/u/.orca-remote/runtimes/node-x/bin/node', {}, 'linux'), null)
-  assert.equal(resolveRelaunchTarget('C:\\Program Files\\nodejs\\node.exe', {}, 'win32'), null)
-  assert.deepEqual(
-    resolveRelaunchTarget('/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper', {}, 'darwin'),
-    { command: 'open', args: ['-a', '/Applications/Orca.app'] }
-  )
-  assert.deepEqual(
-    resolveRelaunchTarget('/tmp/.mount_Orca/orca-ide', { APPIMAGE: '/home/u/Orca.AppImage' }, 'linux'),
-    { command: '/home/u/Orca.AppImage', args: [] }
-  )
-  console.log('PASS: shell quoting, path/botsRoot discovery & relaunch resolution')
-}
+  // 2. Secret scan, hardcoded path scan, and safe placeholder rendering
+  {
+    assert.ok(findSecretsInText('token: sk-ant-api03-1234567890'))
+    assert.ok(findSecretsInText('apiKey = live_secret_value'))
+    assert.ok(findSecretsInText('https://user:pass@example.com/hook'))
+    assert.equal(findSecretsInText('Normal instruction without credentials'), null)
 
-async function testEndToEndBotSyncAndEdgeCases() {
-  const root = mkdtempSync(join(tmpdir(), 'orca-bot-sync-e2e-'))
-  try {
-    const remoteBare = join(root, 'remote.git')
-    mkdirSync(remoteBare, { recursive: true })
-    execFileSync('git', ['init', '--bare', '-b', 'main', remoteBare], { stdio: 'ignore' })
+    const hits = findHardcodedPathsInText('Read /home/olduser/work/repo and /Users/alice/docs and C:\\Users\\bob\\proj')
+    assert.equal(hits.length, 3)
 
-    const gitConfigHome = join(root, 'git-home')
-    mkdirSync(gitConfigHome, { recursive: true })
-    writeFileSync(
-      join(gitConfigHome, '.gitconfig'),
-      '[user]\n  name = Orca Bot Sync Test\n  email = test@example.com\n',
-      'utf8'
+    const rendered = renderTemplateText(
+      'Repo: {{repo_path}}, GH: ${{ secrets.TOKEN }}, Unknown: {{undeclared}}',
+      { repo_path: '/srv/app' },
+      new Set(['repo_path'])
     )
-    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: join(gitConfigHome, '.gitconfig') }
+    assert.equal(rendered, 'Repo: /srv/app, GH: ${{ secrets.TOKEN }}, Unknown: {{undeclared}}')
+    console.log('✓ Test 2 passed: secret scan, hardcoded path scan & declared-only placeholder rendering')
+  }
 
-    // 1. Setup Machine A with BOTH a legacy bot (`antigravity` in `bots`) and a newer-agent bot (`cursor` in `botsNewerAgents`)
-    const homeA = join(root, 'machine-a')
-    const userDataA = join(homeA, '.orca')
-    const profileDirA = join(userDataA, 'profiles', 'local-default')
-    const dbA = join(profileDirA, 'profile-state.db')
-    const botsRootA = join(userDataA, 'bots')
-    mkdirSync(profileDirA, { recursive: true })
-    mkdirSync(join(botsRootA, 'scout', 'memory'), { recursive: true })
-    mkdirSync(join(botsRootA, 'scout', 'skills', 'triage'), { recursive: true })
-    mkdirSync(join(botsRootA, 'scout', '.orca'), { recursive: true })
-    mkdirSync(join(botsRootA, 'cursor-bot'), { recursive: true })
-
-    writeFileSync(
-      join(userDataA, 'orca-profile-index.json'),
-      JSON.stringify({ schemaVersion: 1, activeProfileId: 'local-default', profiles: [] }),
-      'utf8'
-    )
-
-    const scoutDirA = join(botsRootA, 'scout')
-    writeFileSync(join(scoutDirA, 'SOUL.md'), '# Scout\nYou triage bugs carefully.\n', 'utf8')
-    writeFileSync(join(scoutDirA, 'MEMORY.md'), '- 2026-12-01: Checkout uses Stripe.\n', 'utf8')
-    writeFileSync(join(scoutDirA, 'memory', 'deploy.md'), 'Deploy runs via GitHub Actions.\n', 'utf8')
-    writeFileSync(join(scoutDirA, 'skills', 'triage', 'SKILL.md'), '---\nname: triage\n---\nSteps...\n', 'utf8')
-    writeFileSync(join(scoutDirA, 'avatar.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
-    // HTTP MCP tool (with query/auth that must be stripped) + command MCP tool (must be skipped)
-    writeFileSync(
-      join(scoutDirA, '.orca', 'bot-tools.json'),
-      JSON.stringify({
-        servers: [
-          { name: 'linear-mcp', url: 'https://user:secret@mcp.example.com/v1?api_key=123#frag', headers: { Authorization: 'Bearer x' } },
-          { name: 'local-cmd', command: 'npx', args: ['some-mcp'] }
-        ]
-      }),
-      'utf8'
-    )
-    // Sensitive & unsafe files that MUST be skipped
-    writeFileSync(join(scoutDirA, '.env'), 'SECRET=123\n', 'utf8')
-    writeFileSync(join(scoutDirA, 'memory', 'leaked.md'), 'token=ghp_1234567890abcdefghijklmnopqrstuvwxyz1234\n', 'utf8')
-    const outsideSecret = join(root, 'outside.txt')
-    writeFileSync(outsideSecret, 'outside secret', 'utf8')
-    symlinkSync(outsideSecret, join(scoutDirA, 'skills', 'triage', 'escape.md'))
-
-    writeFileSync(join(botsRootA, 'cursor-bot', 'SOUL.md'), '# Cursor Bot\nReviews PRs.\n', 'utf8')
-
-    const botIdA = '11111111-1111-4111-8111-111111111111'
-    const botIdCursor = '22222222-2222-4222-8222-222222222222'
-    pythonHelper.initDb(dbA, 'local-default', 7, {
-      schemaVersion: 1,
-      settings: { theme: 'machine-a-theme' },
+  // 3. Export pure template (default) vs withMemorySeed, templatize, validate, and multi-instance apply
+  {
+    const hostA = makeFakeHost(join(work, 'host-a'), {
       bots: [
         {
-          id: botIdA,
-          name: 'Scout',
+          id: 'bot-a-1',
+          name: 'Research Bot',
           hostId: 'local',
-          folder: 'scout',
-          folderWorkspaceId: 'fw-old',
-          agent: 'antigravity',
-          avatar: 'upload:avatar.png',
-          launch: { model: 'gemini-4-neon', options: { effort: 'xhigh' } },
-          sidebarOrder: 0,
-          paused: false,
-          notifications: { needsPermission: true, taskComplete: true, couldNotFinish: true },
-          members: [{ id: 'm1', name: 'Alice' }],
-          slack: { workspaceId: 'T123' },
-          linear: { orgId: 'L123' },
-          github: { installationId: 'G123' },
-          chatSessionId: 'sess-old',
-          createdAt: 1000,
-          updatedAt: 2000
+          folder: 'research-bot',
+          folderWorkspaceId: 'fw-a-1',
+          agent: 'claude',
+          avatar: 'custom',
+          avatarColor: '#112233',
+          launch: { model: 'claude-sonnet-4-6', options: { effort: 'high' } },
+          permissionMode: 'auto',
+          sidebarOrder: 2,
+          notifications: { needsPermission: true, taskComplete: false, couldNotFinish: true },
+          members: ['team-1'],
+          slack: { botUserId: 'U123' },
+          firstRun: true
         }
       ],
       botsNewerAgents: [
         {
-          id: botIdCursor,
-          name: 'Cursor Bot',
+          id: 'bot-a-2',
+          name: 'Gemini Analyst',
           hostId: 'local',
-          folder: 'cursor-bot',
-          folderWorkspaceId: 'fw-cursor',
-          agent: 'cursor',
-          avatar: 'mascot:A1',
-          sidebarOrder: 1,
-          paused: false,
-          notifications: { needsPermission: true, taskComplete: true, couldNotFinish: true },
-          members: [],
-          slack: null,
-          linear: null,
-          github: null,
-          chatSessionId: null,
-          createdAt: 1000,
-          updatedAt: 2000
+          folder: 'gemini-analyst',
+          folderWorkspaceId: 'fw-a-2',
+          agent: 'gemini',
+          avatar: 'mascot:N2'
         }
       ],
-      botOrder: [botIdA, botIdCursor],
+      botOrder: ['bot-a-2', 'bot-a-1'],
       automations: [
         {
-          id: 'auto-old-1',
-          name: 'Morning Digest',
-          prompt: 'Summarize overnight issues',
-          precheck: { command: 'test -f /old/host', timeoutSeconds: 10 },
-          agentId: 'antigravity',
-          rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0',
-          dtstart: 1000,
+          id: 'auto-1',
+          name: 'Daily Digest',
+          prompt: 'Inspect /home/olduser/papers and write digest',
+          rrule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0',
           timezone: 'UTC',
-          timezoneExplicit: true,
-          bot: { botId: botIdA, chat: { sessionId: 'old-chat' }, resultsTo: { kind: 'slack-channel', channelId: 'C1' } },
-          projectId: '',
-          executionTargetType: 'local',
-          executionTargetId: 'local',
-          schedulerOwner: 'local_host_service',
-          workspaceMode: 'existing',
-          workspaceId: 'folder:fw-old',
-          baseBranch: null,
-          reuseSession: false,
-          enabled: true,
-          nextRunAt: 2000,
-          missedRunPolicy: 'run_once_within_grace',
-          missedRunGraceMinutes: 720,
-          createdAt: 1000,
-          updatedAt: 1000
+          agentId: 'claude',
+          bot: { botId: 'bot-a-1', chat: 'old-chat', resultsTo: 'slack' }
         },
         {
-          id: 'auto-event-only',
-          name: 'Slack Watcher',
-          prompt: 'Watch #eng',
-          agentId: 'antigravity',
+          id: 'auto-once',
+          name: 'One-shot wait',
+          prompt: 'Ping once',
+          once: true,
+          rrule: 'FREQ=DAILY;COUNT=1',
+          bot: { botId: 'bot-a-1' }
+        },
+        {
+          id: 'auto-event',
+          name: 'PR hook',
+          prompt: 'Watch PR',
           rrule: 'FREQ=DAILY',
-          on: [{ source: 'slack', event: 'message' }],
-          bot: { botId: botIdA },
-          enabled: true
+          on: [{ source: 'github', event: 'pr_opened' }],
+          bot: { botId: 'bot-a-1' }
         }
       ]
     })
 
-    const pathsA = resolveOrcaPaths({ home: homeA, platform: 'linux', env: { XDG_CONFIG_HOME: join(homeA, '.config') } })
-    const listedA = listLocalBots(pathsA, activeDriver)
-    assert.equal(listedA.length, 2, 'must list both legacy bots and botsNewerAgents')
-    assert.equal(listedA[0].toolCount, 1)
-    assert.equal(listedA[0].automationCount, 1, 'event-triggered automation must not be counted as portable schedule')
-
-    // 2. Export both Bots, then execute generated Git commands in bash
-    const repoA = join(root, 'machine-a', 'sync-repo')
-    const exp = exportBotsToFolder(
-      pathsA,
-      repoA,
-      { includeMemory: true, includeAutomations: true, botFolders: ['scout', 'cursor-bot'] },
-      activeDriver
-    )
-    assert.deepEqual(exp.exportedBots, ['scout', 'cursor-bot'])
-    assert.equal(exp.exportedAutomations, 1)
-    assert.ok(exp.skippedFiles.some((f) => f.file.includes('leaked.md')))
-    assert.ok(exp.skippedFiles.some((f) => f.file.includes('escape.md')))
-    assert.ok(exp.skippedFiles.some((f) => f.file.includes('local-cmd')))
-
-    const exportedScoutMeta = JSON.parse(readFileSync(join(repoA, 'bots', 'scout', 'meta.json'), 'utf8'))
-    assert.deepEqual(exportedScoutMeta.tools, [{ name: 'linear-mcp', url: 'https://mcp.example.com/v1' }])
-    assert.equal(exportedScoutMeta.schedules.length, 1)
-    assert.equal(exportedScoutMeta.schedules[0].rrule, 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0')
-
-    const exportCmds = buildExportGitCommands({
-      repoDir: repoA,
-      repoUrl: remoteBare,
-      branch: 'main',
-      commitMessage: 'initial bot backup'
-    })
-    execFileSync('bash', ['-euo', 'pipefail', '-c', exportCmds], { env: gitEnv, stdio: 'ignore' })
-
-    // 3. Setup fresh Machine B & execute generated git clone command
-    const userDataB = join(root, 'machine-b', 'Orca')
-    const profileDirB = join(userDataB, 'profiles', 'local')
-    const dbB = join(profileDirB, 'profile-state.db')
-    const botsRootB = join(root, 'machine-b', '.orca', 'bots')
-    mkdirSync(profileDirB, { recursive: true })
+    const botDirA = join(hostA.botsRoot, 'research-bot')
+    mkdirSync(join(botDirA, 'skills', 'digest'), { recursive: true })
+    mkdirSync(join(botDirA, 'memory'), { recursive: true })
+    mkdirSync(join(botDirA, '.orca'), { recursive: true })
+    writeFileSync(join(botDirA, 'SOUL.md'), '# Research Bot\nCheck /home/olduser/papers daily.\n', 'utf8')
+    writeFileSync(join(botDirA, 'skills', 'digest', 'SKILL.md'), 'Summarize papers in /home/olduser/papers.\n', 'utf8')
+    writeFileSync(join(botDirA, 'skills', 'digest', 'bad.md'), 'api_key = super_secret_token\n', 'utf8')
+    writeFileSync(join(botDirA, 'MEMORY.md'), '2026-01-01 Prefer concise bullet summaries.\n', 'utf8')
+    writeFileSync(join(botDirA, 'memory', 'prefs.md'), 'Use markdown tables.\n', 'utf8')
+    writeFileSync(join(botDirA, 'avatar.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]))
     writeFileSync(
-      join(userDataB, 'orca-profile-index.json'),
-      JSON.stringify({ schemaVersion: 1, activeProfileId: 'local', profiles: [] }),
-      'utf8'
-    )
-    pythonHelper.initDb(dbB, 'local', 3, {
-      schemaVersion: 1,
-      settings: { theme: 'machine-b-untouched' }
-    })
-
-    const pathsB = resolveOrcaPaths({ userDataPath: userDataB, botsRoot: botsRootB })
-    const repoB = join(root, 'machine-b', 'sync-repo')
-    const pullCmds = buildPullGitCommands({ repoDir: repoB, repoUrl: remoteBare, branch: 'main' })
-    execFileSync('bash', ['-euo', 'pipefail', '-c', pullCmds], { env: gitEnv, stdio: 'ignore' })
-
-    const inspectedB = inspectBackupFolder(repoB, [])
-    assert.equal(inspectedB.error, null)
-    assert.equal(inspectedB.manifest.bots.length, 2)
-
-    // Verify corrupt manifest returns error instead of throwing
-    const badRepo = join(root, 'bad-repo')
-    mkdirSync(badRepo, { recursive: true })
-    writeFileSync(join(badRepo, 'manifest.json'), '<<<<<<< HEAD\n{bad', 'utf8')
-    const badInspected = inspectBackupFolder(badRepo, [])
-    assert.equal(badInspected.manifest, null)
-    assert.ok(badInspected.error.includes('manifest.json'))
-
-    // 4. Test real offline-apply CLI entry invoked through a SYMLINK (if Node 24 is running, tests real nodeSqliteDriver via CLI!)
-    const fakeOrca = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000)'], {
-      stdio: 'ignore'
-    })
-    const planPath = join(root, 'plan.json')
-    const receiptPath = join(root, 'receipt.json')
-    const lockPath = join(root, 'apply.lock')
-    writeFileSync(
-      planPath,
+      join(botDirA, '.orca', 'bot-tools.json'),
       JSON.stringify({
-        orcaPid: fakeOrca.pid,
-        platform: process.platform,
-        initialDelayMs: 50,
-        autoQuit: true,
-        autoRelaunch: false,
-        lockPath,
-        paths: pathsB,
-        repoDir: repoB,
-        receiptPath,
-        restoreAutomations: true,
-        botFolders: ['scout', 'cursor-bot']
+        servers: [
+          { name: 'docs-http', url: 'https://user:pw@docs.example.com/mcp?token=abc#frag' },
+          { name: 'local-stdio', command: '/home/olduser/bin/mcp', args: [] }
+        ]
       }),
       'utf8'
     )
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid }), 'utf8')
+    symlinkSync('/etc/hosts', join(botDirA, 'skills', 'link.md'))
 
-    if (hasNativeSqlite) {
-      const symlinkedScript = join(root, 'symlink-offline-apply.mjs')
-      symlinkSync(join(process.cwd(), 'worker', 'offline-apply.mjs'), symlinkedScript)
-      // Use async spawn (not execFileSync) so our event loop reaps fakeOrca as soon as it exits on SIGTERM.
-      await new Promise((resolveExit, rejectExit) => {
-        const helper = spawn(process.execPath, [symlinkedScript, planPath], { stdio: 'inherit' })
-        helper.on('error', rejectExit)
-        helper.on('exit', (code) =>
-          code === 0 ? resolveExit() : rejectExit(new Error(`offline-apply exited with code ${code}`))
-        )
-      })
-    } else {
-      await runOfflineApply(planPath, { driver: activeDriver, timeoutMs: 10_000, settleMs: 50 })
-    }
-
-    assert.equal(existsSync(lockPath), false, 'lockfile must be cleaned after offline-apply')
-    const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'))
-    assert.equal(receipt.status, 'success')
-    assert.deepEqual(receipt.restoredBots, ['scout', 'cursor-bot'])
-    assert.equal(receipt.restoredAutomations, 1)
-    assert.equal(existsSync(join(receipt.backupPath, 'profile-state.db')), true)
-
-    // 5. Verify Machine B SQLite: settings untouched, bots/botsNewerAgents partitioned, NO firstRun:false, real Automation schema
-    const rawB = pythonHelper.inspectAllRows(dbB)
-    assert.equal(rawB.meta.revision, '4')
-    assert.equal(rawB.docs.settings.revision, 3)
-
-    for (const domain of ['bots', 'botsNewerAgents', 'botOrder', 'projectGroups', 'folderWorkspaces', 'automations']) {
-      const doc = rawB.docs[domain]
-      assert.ok(doc, `domain ${domain} must exist`)
-      assert.equal(doc.revision, 4)
-      assert.equal(doc.contentHash, hashPayload(doc.payload))
-    }
-
-    const legacyBotsB = JSON.parse(rawB.docs.bots.payload)
-    const newerBotsB = JSON.parse(rawB.docs.botsNewerAgents.payload)
-    assert.equal(legacyBotsB.length, 1)
-    assert.equal(newerBotsB.length, 1)
-    const restoredScout = legacyBotsB[0]
-    assert.equal('firstRun' in restoredScout, false, 'P0: firstRun must be omitted, never false')
-    assert.equal(restoredScout.sidebarOrder, 0)
-    assert.equal(newerBotsB[0].agent, 'cursor')
-    assert.equal('firstRun' in newerBotsB[0], false)
-
-    const automationsB = JSON.parse(rawB.docs.automations.payload)
-    assert.equal(automationsB.length, 1)
-    assert.equal(automationsB[0].rrule, 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0')
-    assert.equal(automationsB[0].agentId, 'antigravity')
-    assert.equal(automationsB[0].workspaceMode, 'existing')
-    assert.equal(automationsB[0].workspaceId, `folder:${restoredScout.folderWorkspaceId}`)
-    assert.equal(automationsB[0].enabled, false)
-    assert.equal(automationsB[0].missedRunPolicy, 'run_once_within_grace')
-    assert.deepEqual(automationsB[0].bot, { botId: restoredScout.id })
-
-    // Verify restored HTTP MCP tools
-    const restoredTools = JSON.parse(readFileSync(join(botsRootB, 'scout', '.orca', 'bot-tools.json'), 'utf8'))
-    assert.deepEqual(restoredTools.servers, [{ name: 'linear-mcp', url: 'https://mcp.example.com/v1' }])
-
-    // 6. Test update edge cases: deleted skill, removed avatar.png, cleared launch, renamed bot, preserved members, symlink target
-    rmSync(join(repoB, 'bots', 'scout', 'files', 'skills'), { recursive: true, force: true })
-    rmSync(join(repoB, 'bots', 'scout', 'avatar.png'), { force: true })
-    const updatedMeta = JSON.parse(readFileSync(join(repoB, 'bots', 'scout', 'meta.json'), 'utf8'))
-    updatedMeta.bot.name = 'Scout Renamed'
-    updatedMeta.bot.avatar = 'mascot:B1'
-    delete updatedMeta.bot.launch
-    updatedMeta.hasAvatarFile = false
-    writeFileSync(join(repoB, 'bots', 'scout', 'meta.json'), JSON.stringify(updatedMeta, null, 2), 'utf8')
-
-    // Inject local credential into bot-tools.json to confirm update preserves it for same URL
-    writeFileSync(
-      join(botsRootB, 'scout', '.orca', 'bot-tools.json'),
-      JSON.stringify({ servers: [{ name: 'linear-mcp', url: 'https://mcp.example.com/v1', credential: 'cred-local-1' }] }),
-      'utf8'
+    const listed = listLocalBots(hostA, activeDriver)
+    assert.deepEqual(
+      listed.map((b) => b.folder),
+      ['gemini-analyst', 'research-bot']
     )
-    // Inject a symlink at target SOUL.md to confirm copyTreeSafe unlinks instead of writing through it
-    const innocentTarget = join(root, 'innocent.txt')
-    writeFileSync(innocentTarget, 'do-not-overwrite', 'utf8')
-    rmSync(join(botsRootB, 'scout', 'SOUL.md'), { force: true })
-    symlinkSync(innocentTarget, join(botsRootB, 'scout', 'SOUL.md'))
 
-    const secondApply = applyBotPlanToProfile(
-      pathsB,
-      repoB,
-      { restoreAutomations: true, botFolders: ['scout'] },
+    const repoDir = join(work, 'template-repo')
+
+    // Default export = pure template (NO memory-seed/)
+    const pureExport = exportBotTemplate(hostA, 'research-bot', join(repoDir, 'bots', 'research-pure'), { slug: 'research-pure' }, activeDriver)
+    assert.equal(pureExport.hasMemorySeed, false)
+    assert.equal(existsSync(join(repoDir, 'bots', 'research-pure', 'memory-seed')), false)
+    assert.equal(pureExport.toolCount, 1) // HTTP MCP kept, stdio skipped
+    assert.equal(pureExport.scheduleCount, 1) // once & event-triggered dropped
+    assert.ok(pureExport.skippedFiles.some((s) => s.file === 'skills/digest/bad.md'))
+    assert.ok(pureExport.skippedFiles.some((s) => s.file === 'skills/link.md'))
+    assert.ok(pureExport.skippedFiles.some((s) => s.file.includes('local-stdio')))
+    assert.equal(pureExport.hardcodedPaths.length, 3) // SOUL.md + SKILL.md + schedule prompt
+
+    // Export with optional memory-seed
+    const tplDir = join(repoDir, 'bots', 'research-bot')
+    const fullExport = exportBotTemplate(
+      hostA,
+      'research-bot',
+      tplDir,
+      { slug: 'research-bot', withMemorySeed: true },
       activeDriver
     )
-    assert.equal(secondApply.restoredAutomations, 0, 'duplicate schedule must not be added')
-    assert.equal(readFileSync(innocentTarget, 'utf8'), 'do-not-overwrite', 'symlink target must never be written through')
-    assert.equal(lstatSync(join(botsRootB, 'scout', 'SOUL.md')).isSymbolicLink(), false)
-    assert.equal(existsSync(join(botsRootB, 'scout', 'skills', 'triage', 'SKILL.md')), false, 'stale skill must be removed')
-    assert.equal(existsSync(join(botsRootB, 'scout', 'avatar.png')), false, 'stale avatar.png must be removed')
-    const keptTools = JSON.parse(readFileSync(join(botsRootB, 'scout', '.orca', 'bot-tools.json'), 'utf8'))
-    assert.equal(keptTools.servers[0].credential, 'cred-local-1', 'local tool credential must be preserved')
+    assert.equal(fullExport.hasMemorySeed, true)
+    assert.equal(existsSync(join(tplDir, 'memory-seed', 'MEMORY.md')), true)
 
-    const afterUpdate = pythonHelper.inspectAllRows(dbB)
-    const scoutAfter = JSON.parse(afterUpdate.docs.bots.payload)[0]
-    assert.equal(scoutAfter.id, restoredScout.id)
-    assert.equal(scoutAfter.name, 'Scout Renamed')
-    assert.equal('launch' in scoutAfter, false, 'cleared launch field must be removed on update')
-    const fwAfter = JSON.parse(afterUpdate.docs.folderWorkspaces.payload).find((w) => w.id === scoutAfter.folderWorkspaceId)
-    assert.equal(fwAfter.name, 'Scout Renamed', 'folderWorkspace.name must sync with renamed Bot')
+    // Simulate Agent templatization: replace hardcoded paths with {{papers_dir}} & declare variable
+    const tplJson = JSON.parse(readFileSync(join(tplDir, 'template.json'), 'utf8'))
+    tplJson.variables = [
+      { key: 'papers_dir', description: 'Local papers folder', required: true, example: '~/papers' }
+    ]
+    tplJson.requirements.clis = ['git']
+    tplJson.schedules[0].prompt = tplJson.schedules[0].prompt.replace('/home/olduser/papers', '{{papers_dir}}')
+    writeFileSync(join(tplDir, 'template.json'), JSON.stringify(tplJson, null, 2) + '\n', 'utf8')
+    writeFileSync(join(tplDir, 'files', 'SOUL.md'), '# Research Bot\nCheck {{papers_dir}} daily.\n', 'utf8')
+    writeFileSync(join(tplDir, 'files', 'skills', 'digest', 'SKILL.md'), 'Summarize papers in {{papers_dir}}.\n', 'utf8')
 
-    // 7. Test filesystem rollback when DB write fails mid-apply
-    writeFileSync(join(botsRootB, 'scout', 'SOUL.md'), '# Original Before Failed Apply\n', 'utf8')
+    // Validate without vars (passes cleanly, 0 hardcoded paths)
+    const vNoVars = validateBotTemplate(tplDir)
+    assert.equal(vNoVars.ok, true)
+    assert.equal(vNoVars.hardcodedPaths.length, 0)
+    assert.equal(vNoVars.warnings.length, 0)
+
+    // Validate with missing required var -> fails
+    const vMissing = validateBotTemplate(tplDir, { vars: {} })
+    assert.equal(vMissing.ok, false)
+    assert.ok(vMissing.errors.some((e) => e.includes('papers_dir')))
+
+    // Inspect templates folder
+    const catalog = inspectTemplatesFolder(repoDir, [])
+    assert.equal(catalog.error, null)
+    assert.equal(catalog.templates.length, 2)
+
+    // Also export newer-agent Bot (`gemini`) to verify botsNewerAgents + botOrder
+    exportBotTemplate(hostA, 'gemini-analyst', join(repoDir, 'bots', 'gemini-analyst'), { slug: 'gemini-analyst' }, activeDriver)
+
+    // Instantiate on Host B:
+    // (a) Pure template instantiation (default: NO memory-seed injected!)
+    const hostB = makeFakeHost(join(work, 'host-b'))
+    const dryPlan = applyBotTemplateToProfile(
+      hostB,
+      tplDir,
+      { vars: { papers_dir: '/srv/new-papers' }, restoreAutomations: true, dryRun: true },
+      activeDriver
+    )
+    assert.equal(dryPlan.dryRun, true)
+    assert.equal(dryPlan.injectedMemorySeed, false)
+    assert.equal(existsSync(join(hostB.botsRoot, 'research-bot')), false)
+
+    const instPure = applyBotTemplateToProfile(
+      hostB,
+      tplDir,
+      { vars: { papers_dir: '/srv/new-papers' }, restoreAutomations: true },
+      activeDriver
+    )
+    assert.equal(instPure.action, 'create')
+    assert.equal(instPure.injectedMemorySeed, false)
+    assert.equal(instPure.restoredAutomations, 1)
+    assert.ok(instPure.backupPath && existsSync(instPure.backupPath))
+    assert.equal(readFileSync(join(hostB.botsRoot, 'research-bot', 'SOUL.md'), 'utf8'), '# Research Bot\nCheck /srv/new-papers daily.\n')
+    assert.equal(readFileSync(join(hostB.botsRoot, 'research-bot', 'MEMORY.md'), 'utf8'), '# Memory\n')
+    const restoredTools = JSON.parse(readFileSync(join(hostB.botsRoot, 'research-bot', '.orca', 'bot-tools.json'), 'utf8'))
+    assert.equal(restoredTools.servers[0].url, 'https://docs.example.com/mcp')
+
+    // (b) Second instance from the SAME template with custom folder/name + memory-seed injected!
+    const instClone = applyBotTemplateToProfile(
+      hostB,
+      tplDir,
+      {
+        vars: { papers_dir: '/srv/ml-papers' },
+        targetFolder: 'research-ml',
+        targetName: 'ML Research Bot',
+        includeMemorySeed: true
+      },
+      activeDriver
+    )
+    assert.equal(instClone.folder, 'research-ml')
+    assert.equal(instClone.injectedMemorySeed, true)
+    assert.ok(readFileSync(join(hostB.botsRoot, 'research-ml', 'MEMORY.md'), 'utf8').includes('concise bullet summaries'))
+    assert.ok(existsSync(join(hostB.botsRoot, 'research-ml', 'memory', 'prefs.md')))
+
+    // (c) Instantiate newer-agent Bot (`gemini`) and verify botsNewerAgents + botOrder + omitted firstRun
+    applyBotTemplateToProfile(hostB, join(repoDir, 'bots', 'gemini-analyst'), {}, activeDriver)
+    const snapB = activeDriver.readDocuments(hostB.dbPath, ['bots', 'botsNewerAgents', 'botOrder', 'projectGroups', 'folderWorkspaces', 'automations'])
+    assert.equal(snapB.values.bots.length, 2)
+    assert.equal(snapB.values.botsNewerAgents.length, 1)
+    assert.equal(snapB.values.botsNewerAgents[0].agent, 'gemini')
+    assert.equal(snapB.values.botOrder.length, 3)
+    for (const bot of [...snapB.values.bots, ...snapB.values.botsNewerAgents]) {
+      assert.equal('firstRun' in bot, false, 'firstRun must be omitted')
+    }
+    const autoB = snapB.values.automations[0]
+    assert.equal(autoB.enabled, false)
+    assert.equal(autoB.prompt, 'Inspect /srv/new-papers and write digest')
+    assert.equal(autoB.workspaceMode, 'existing')
+    assert.ok(autoB.workspaceId.startsWith('folder:'))
+    assert.equal('chat' in autoB.bot, false)
+
+    // Verify partitionStoredBots deletes botsNewerAgents/botOrder when newer is empty
+    const onlyLegacy = partitionStoredBots(snapB.values.bots)
+    assert.equal(onlyLegacy.botsNewerAgents, null)
+    assert.equal(onlyLegacy.botOrder, null)
+
+    // Verify disk rollback when SQLite write fails
+    const existingSoulBefore = readFileSync(join(hostB.botsRoot, 'research-bot', 'SOUL.md'), 'utf8')
     const failingDriver = {
-      readDocuments: (...args) => activeDriver.readDocuments(...args),
-      writeDocuments: () => {
-        throw new Error('simulated sqlite write error')
+      readDocuments: activeDriver.readDocuments,
+      writeDocuments() {
+        throw new Error('Simulated SQLite write failure')
       }
     }
     assert.throws(
-      () => applyBotPlanToProfile(pathsB, repoB, { restoreAutomations: false, botFolders: ['scout'] }, failingDriver),
-      /simulated sqlite write error/
+      () => applyBotTemplateToProfile(hostB, tplDir, { vars: { papers_dir: '/should-rollback' } }, failingDriver),
+      /Simulated SQLite write failure/
     )
-    assert.equal(
-      readFileSync(join(botsRootB, 'scout', 'SOUL.md'), 'utf8'),
-      '# Original Before Failed Apply\n',
-      'filesystem changes must roll back on DB write error'
+    assert.equal(readFileSync(join(hostB.botsRoot, 'research-bot', 'SOUL.md'), 'utf8'), existingSoulBefore)
+    console.log('✓ Test 3 passed: pure template vs memory-seed, multi-instance, Orca invariants & rollback')
+  }
+
+  // 4. Experimental general settings migration (curated allowlist, blocklist, secret scan, non-destructive merge)
+  {
+    const hostSrc = makeFakeHost(join(work, 'settings-src'), {
+      settings: {
+        theme: 'dark',
+        agentLaunchChoices: { claude: { model: 'claude-sonnet-4-6', options: { effort: 'high' } } },
+        branchPrefix: 'feat/',
+        notifications: { enabled: true, customSoundPath: '/Users/alice/bell.wav' },
+        workspaceDir: '/Users/alice/code',
+        claudeManagedAccounts: [{ id: 'secret-acc' }],
+        opencodeSessionCookie: 'cookie-val',
+        agentDefaultEnv: { OPENAI_API_KEY: 'sk-12345678901234567890' },
+        agentYoloDefaultsMigrated: true,
+        brandNewCustomFlag: 'hello'
+      }
+    })
+    const outFile = join(work, 'settings-repo', 'settings', 'orca-settings.json')
+    const exp = exportSettingsBundle(hostSrc, outFile, {}, activeDriver)
+    assert.equal(exp.unclassifiedKeys.includes('brandNewCustomFlag'), true)
+    const exportedJson = JSON.parse(readFileSync(outFile, 'utf8'))
+    assert.equal(exportedJson.experimental, true)
+    assert.equal(exportedJson.settings.theme, 'dark')
+    assert.equal(exportedJson.settings.branchPrefix, 'feat/')
+    assert.equal('customSoundPath' in exportedJson.settings.notifications, false)
+    assert.equal('workspaceDir' in exportedJson.settings, false)
+    assert.equal('claudeManagedAccounts' in exportedJson.settings, false)
+    assert.equal('opencodeSessionCookie' in exportedJson.settings, false)
+    assert.equal('agentDefaultEnv' in exportedJson.settings, false)
+    assert.equal('agentYoloDefaultsMigrated' in exportedJson.settings, false)
+
+    assert.equal(validateSettingsBundle(outFile).ok, true)
+
+    // Target remote host: only apply `agent,git` categories and preserve local host keys & notifications path
+    const hostDst = makeFakeHost(join(work, 'settings-dst'), {
+      settings: {
+        theme: 'light',
+        workspaceDir: '/home/remote/work',
+        claudeManagedAccounts: [{ id: 'remote-acc' }],
+        notifications: { enabled: false, customSoundPath: '/home/remote/ping.ogg' }
+      }
+    })
+    const merged = applySettingsBundleToProfile(hostDst, outFile, { categories: ['agent', 'git'] }, activeDriver)
+    assert.deepEqual(merged.changedKeys.sort(), ['agentLaunchChoices', 'branchPrefix'])
+    const dstSettings = activeDriver.readDocuments(hostDst.dbPath, ['settings']).values.settings
+    assert.equal(dstSettings.theme, 'light') // appearance skipped
+    assert.equal(dstSettings.workspaceDir, '/home/remote/work') // preserved
+    assert.equal(dstSettings.claudeManagedAccounts[0].id, 'remote-acc') // preserved
+    assert.equal(dstSettings.branchPrefix, 'feat/') // merged
+    assert.equal(dstSettings.agentLaunchChoices.claude.model, 'claude-sonnet-4-6') // merged
+
+    // Full merge preserves target customSoundPath
+    applySettingsBundleToProfile(hostDst, outFile, {}, activeDriver)
+    const dstSettingsAll = activeDriver.readDocuments(hostDst.dbPath, ['settings']).values.settings
+    assert.equal(dstSettingsAll.theme, 'dark')
+    assert.equal(dstSettingsAll.notifications.enabled, true)
+    assert.equal(dstSettingsAll.notifications.customSoundPath, '/home/remote/ping.ogg')
+
+    // Reject tampered settings bundle containing blocked key
+    const badSettingsPath = join(work, 'bad-settings.json')
+    writeFileSync(
+      badSettingsPath,
+      JSON.stringify({ formatVersion: 1, experimental: true, settings: { workspaceDir: '/evil' } }),
+      'utf8'
+    )
+    assert.equal(validateSettingsBundle(badSettingsPath).ok, false)
+    console.log('✓ Test 4 passed: experimental settings export, category merge, blocklist & target preservation')
+  }
+
+  // 5. Git command generation (POSIX + Windows PowerShell) & real local git round-trip
+  {
+    const winCmd = buildExportGitCommands({
+      repoDir: "C:\\Users\\O'Brien\\repo",
+      repoUrl: 'https://example.com/org/bots.git',
+      branch: 'main',
+      commitMessage: '$(whoami) $HOME',
+      platformName: 'win32'
+    })
+    assert.ok(winCmd.includes("'$(whoami) $HOME'"))
+    assert.throws(() => buildPullGitCommands({ repoDir: '/tmp/x', repoUrl: '--upload-pack=evil', branch: 'main' }))
+
+    const bareRepo = join(work, 'bare.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRepo], { stdio: 'ignore' })
+    const localRepo = join(work, 'git-roundtrip')
+    mkdirSync(localRepo, { recursive: true })
+    writeFileSync(join(localRepo, 'README.md'), 'templates\n', 'utf8')
+    const pushCmds = buildExportGitCommands({
+      repoDir: localRepo,
+      repoUrl: bareRepo,
+      branch: 'main',
+      commitMessage: 'init templates'
+    })
+    execFileSync(
+      'bash',
+      ['-euo', 'pipefail', '-c', `export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t\n${pushCmds}`],
+      { stdio: 'ignore' }
+    )
+    const cloneDir = join(work, 'git-cloned')
+    const pullCmd = buildPullGitCommands({ repoDir: cloneDir, repoUrl: bareRepo, branch: 'main', hasGitDir: false })
+    execFileSync('bash', ['-euo', 'pipefail', '-c', pullCmd], { stdio: 'ignore' })
+    assert.equal(readFileSync(join(cloneDir, 'README.md'), 'utf8'), 'templates\n')
+    console.log('✓ Test 5 passed: safe Git command generation & real git round-trip')
+  }
+
+  // 6. CLI end-to-end (including experimental settings gate & orcad live-PID guard / --stop-orcad)
+  if (HAS_NODE_SQLITE) {
+    const cliHost = makeFakeHost(join(work, 'cli-host'), {
+      bots: [
+        {
+          id: 'cli-bot-1',
+          name: 'CLI Bot',
+          hostId: 'local',
+          folder: 'cli-bot',
+          folderWorkspaceId: 'fw-cli-1',
+          agent: 'codex',
+          avatar: 'mascot:N1'
+        }
+      ],
+      settings: { theme: 'dark', branchPrefix: 'dev/' }
+    })
+    mkdirSync(join(cliHost.botsRoot, 'cli-bot'), { recursive: true })
+    writeFileSync(join(cliHost.botsRoot, 'cli-bot', 'SOUL.md'), '# CLI Bot\nWork cleanly.\n', 'utf8')
+
+    // Wrapper script works end-to-end
+    const statusOut = JSON.parse(
+      execFileSync(CLI_WRAPPER, ['status', '--user-data', cliHost.userDataPath, '--json'], {
+        encoding: 'utf8',
+        env: { ...process.env, ORCA_SYNC_NODE: process.execPath }
+      })
+    )
+    assert.equal(statusOut.safeToApplyOffline, true)
+
+    // Experimental settings refused without --experimental-settings
+    assert.throws(
+      () => execFileSync(process.execPath, [CLI_SCRIPT, 'export-settings', '--out', join(work, 's.json'), '--user-data', cliHost.userDataPath], { stdio: 'pipe' }),
+      /EXPERIMENTAL/i
     )
 
-    // 8. Test post-quit failure in runOfflineApply still relaunches Orca
-    const relaunchMarker = join(root, 'relaunched.txt')
-    const fakeOrca2 = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000)'], {
+    // Export via CLI -> validate -> apply with live fake orcad guard
+    const cliTplDir = join(work, 'cli-repo', 'bots', 'cli-bot')
+    execFileSync(process.execPath, [CLI_SCRIPT, 'export', 'cli-bot', '--out', cliTplDir, '--user-data', cliHost.userDataPath, '--json'])
+    const valOut = JSON.parse(execFileSync(process.execPath, [CLI_SCRIPT, 'validate', cliTplDir, '--json'], { encoding: 'utf8' }))
+    assert.equal(valOut.ok, true)
+
+    const targetCliHost = makeFakeHost(join(work, 'cli-target'))
+    const fakeOrcad = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)"], {
       stdio: 'ignore'
     })
-    const failPlanPath = join(root, 'fail-plan.json')
-    const failReceiptPath = join(root, 'fail-receipt.json')
+    const fakeExited = new Promise((resolveExit) => fakeOrcad.once('exit', resolveExit))
+    writeFileSync(join(targetCliHost.userDataPath, 'orcad.lock'), JSON.stringify({ pid: fakeOrcad.pid, role: 'orcad' }), 'utf8')
+
+    // Without --stop-orcad: must refuse
+    assert.throws(
+      () => execFileSync(process.execPath, [CLI_SCRIPT, 'apply', cliTplDir, '--user-data', targetCliHost.userDataPath], { stdio: 'pipe' }),
+      /orcad is running/i
+    )
+
+    // With --stop-orcad: async spawn so parent can reap fakeOrcad after SIGTERM
+    const applyProc = spawn(
+      process.execPath,
+      [CLI_SCRIPT, 'apply', cliTplDir, '--user-data', targetCliHost.userDataPath, '--stop-orcad', '--json'],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    )
+    let stdout = ''
+    let stderr = ''
+    applyProc.stdout.on('data', (d) => (stdout += d.toString()))
+    applyProc.stderr.on('data', (d) => (stderr += d.toString()))
+    const [code] = await Promise.all([new Promise((r) => applyProc.once('exit', r)), fakeExited])
+    assert.equal(code, 0, `CLI apply --stop-orcad failed: ${stderr}`)
+    const applyRes = JSON.parse(stdout)
+    assert.equal(applyRes.folder, 'cli-bot')
+    assert.equal(listLocalBots(targetCliHost, activeDriver).length, 1)
+    console.log('✓ Test 6 passed: CLI wrapper, experimental settings gate & orcad --stop-orcad guard')
+  }
+
+  // 7. Desktop worker offline-apply & relaunch target checks
+  {
+    assert.equal(resolveRelaunchTarget('/usr/bin/node', {}, 'linux'), null)
+    assert.equal(resolveRelaunchTarget('C:\\Program Files\\nodejs\\node.exe', {}, 'win32'), null)
+    assert.deepEqual(
+      resolveRelaunchTarget('/Applications/Orca.app/Contents/MacOS/Orca', {}, 'darwin'),
+      { command: 'open', args: ['-a', '/Applications/Orca.app'] }
+    )
+
+    const offlineHost = makeFakeHost(join(work, 'offline-host'))
+    const tplDir = join(work, 'template-repo', 'bots', 'research-bot')
+    const receiptPath = join(work, 'offline-receipt.json')
+    const lockPath = join(work, 'offline-apply.lock')
+    const planPath = join(work, 'offline-plan.json')
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid }), 'utf8')
     writeFileSync(
-      failPlanPath,
+      planPath,
       JSON.stringify({
-        orcaPid: fakeOrca2.pid,
+        orcaPid: null,
         platform: process.platform,
-        relaunch: {
-          command: process.execPath,
-          args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(relaunchMarker)}, "ok")`]
-        },
-        initialDelayMs: 30,
-        autoQuit: true,
-        autoRelaunch: true,
-        paths: pathsB,
-        repoDir: repoB,
-        receiptPath: failReceiptPath,
-        restoreAutomations: false,
-        botFolders: ['nonexistent-bot']
+        relaunch: null,
+        initialDelayMs: 0,
+        autoQuit: false,
+        autoRelaunch: false,
+        lockPath,
+        paths: offlineHost,
+        templateDir: tplDir,
+        vars: { papers_dir: '/srv/offline-papers' },
+        targetFolder: 'offline-research',
+        targetName: 'Offline Research',
+        includeMemorySeed: false,
+        restoreAutomations: true,
+        receiptPath
       }),
       'utf8'
     )
-    await assert.rejects(() => runOfflineApply(failPlanPath, { driver: activeDriver, timeoutMs: 10_000, settleMs: 30 }))
-    // Wait briefly for detached relaunch command to write marker
-    for (let i = 0; i < 30 && !existsSync(relaunchMarker); i++) {
-      await new Promise((r) => setTimeout(r, 50))
-    }
-    assert.equal(existsSync(relaunchMarker), true, 'Orca must still be relaunched after post-quit apply failure')
-    assert.equal(JSON.parse(readFileSync(failReceiptPath, 'utf8')).status, 'error')
-
-    console.log('PASS: end-to-end Bot-only sync, botsNewerAgents, real Automation schema, MCP tools, rollback & error relaunch')
-  } finally {
-    rmSync(root, { recursive: true, force: true })
+    const receipt = await runOfflineApply(planPath, { driver: activeDriver, settleMs: 0 })
+    assert.equal(receipt.status, 'success')
+    assert.equal(receipt.folder, 'offline-research')
+    assert.equal(existsSync(planPath), false)
+    assert.equal(existsSync(lockPath), false)
+    console.log('✓ Test 7 passed: Desktop offline-apply template instantiation & lock cleanup')
   }
-}
 
-await testSecretScannerAndSchedules()
-await testGitCommandGeneratorsAndPathResolution()
-await testEndToEndBotSyncAndEdgeCases()
-console.log('ALL TESTS PASSED')
+  console.log('\nALL TESTS PASSED')
+} finally {
+  rmSync(work, { recursive: true, force: true })
+}

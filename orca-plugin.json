@@ -3,9 +3,9 @@
   "execution": "trusted-worker",
   "id": "profile-bot-sync",
   "publisher": "pat1ence-coder",
-  "name": "Orca Bot Sync",
-  "version": "0.1.0",
-  "description": "Export and restore Orca Bots (SOUL.md, skills, memory, avatar, and paused schedules) via a local Git sync folder, generating ready-to-run git commands plus safe offline apply & restart.",
+  "name": "Orca Bot Templates",
+  "version": "0.2.0",
+  "description": "Browse private Git Bot templates (pure templates + optional memory-seed), fill template variables to instantiate Bots in Orca, and export Bot template skeletons with copy-ready git commands.",
   "repository": "https://github.com/Pat1ence-coder/orca-sync",
   "engines": {
     "orca": ">=1.4.248"
@@ -16,7 +16,7 @@
     "panels": [
       {
         "id": "sync",
-        "title": "Bot Sync",
+        "title": "Bot Templates",
         "icon": "bot",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -24,40 +24,40 @@
     ],
     "commands": [
       {
-        "id": "exportNow",
-        "title": "Export Orca Bots to Sync Folder"
+        "id": "scanTemplates",
+        "title": "Scan Local Bot Template Library"
       },
       {
-        "id": "scanBackup",
-        "title": "Scan Local Bot Sync Folder"
+        "id": "exportAllTemplates",
+        "title": "Export All Local Bots as Pure Template Skeletons"
       }
     ],
     "settings": [
       {
         "key": "repoUrl",
         "title": "Private Git Repository URL",
-        "description": "SSH or HTTPS URL of your private Bot backup repository (e.g. git@github.com:you/my-orca-bots.git).",
+        "description": "SSH or HTTPS URL of your private Bot template repository (e.g. git@github.com:you/my-orca-bots.git).",
         "type": "string",
         "default": ""
       },
       {
         "key": "branch",
         "title": "Git Branch",
-        "description": "Branch used to store Bot backups.",
+        "description": "Branch used to store Bot templates.",
         "type": "string",
         "default": "main"
       },
       {
         "key": "localRepoPath",
-        "title": "Local Sync Folder Path (Optional)",
+        "title": "Local Template Repo Path (Optional)",
         "description": "Leave empty to use ~/.orca-profile-sync/repo.",
         "type": "string",
         "default": ""
       },
       {
         "key": "autoRestartOnApply",
-        "title": "Automatically Quit & Relaunch Orca on Restore",
-        "description": "When enabled, offline apply asks Orca to quit, writes safely once closed, and relaunches Orca.",
+        "title": "Automatically Quit & Relaunch Orca on Instantiate",
+        "description": "When enabled, instantiating a Bot template asks Orca to quit, writes safely once closed, and relaunches Orca.",
         "type": "boolean",
         "default": true
       }

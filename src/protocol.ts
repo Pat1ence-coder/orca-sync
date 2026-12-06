@@ -1,4 +1,4 @@
-// Shared Panel <-> Worker RPC contract.
+// Shared Panel <-> Worker RPC contract for the Bot Templates panel.
 export {}
 
 export interface LocalBotSummary {
@@ -6,26 +6,55 @@ export interface LocalBotSummary {
   name: string
   folder: string
   agent: string
+  model: string | null
   hasMemory: boolean
   skillCount: number
   toolCount: number
   automationCount: number
 }
 
-export interface RemoteBotSummary {
-  folder: string
+export interface TemplateVariableDef {
+  key: string
+  description?: string
+  required?: boolean
+  default?: string
+  example?: string
+}
+
+export interface BotTemplateSummary {
+  slug: string
+  templateDir: string
   name: string
+  description: string
+  defaultFolder: string
   agent: string
-  hasMemory: boolean
+  model: string | null
+  variables: TemplateVariableDef[]
+  requirements: {
+    agents: string[]
+    clis: string[]
+    notes: string[]
+  }
+  hasMemorySeed: boolean
+  hasAvatarFile: boolean
   skillCount: number
   toolCount: number
-  automationCount: number
+  scheduleCount: number
   existsLocally: boolean
+  valid: boolean
+  errors: string[]
+  warnings: string[]
 }
 
-export interface SecretFinding {
+export interface SkippedFinding {
   file: string
   reason: string
+}
+
+export interface HardcodedPathFinding {
+  file: string
+  line: number
+  match: string
 }
 
 export interface ApplyReceipt {
@@ -33,7 +62,9 @@ export interface ApplyReceipt {
   timestamp: string
   message: string
   backupPath?: string
-  restoredBots?: string[]
+  folder?: string
+  name?: string
+  injectedMemorySeed?: boolean
   restoredAutomations?: number
 }
 
@@ -50,40 +81,41 @@ export interface SyncOverview {
   canAutoRestart: boolean
   localBots: LocalBotSummary[]
   pullCommands: string
-  backupManifest: {
-    exportedAt: string
-    sourcePlatform: string
-    hostname: string
-    schemaVersion: number
-    bots: RemoteBotSummary[]
-  } | null
-  backupError: string | null
+  templates: BotTemplateSummary[]
+  templatesError: string | null
   lastApply: ApplyReceipt | null
 }
 
-export interface ExportRequest {
-  includeMemory: boolean
-  includeAutomations: boolean
-  botFolders: string[]
+export interface ExportTemplateRequest {
+  botFolder: string
+  slug?: string
+  description?: string
+  withMemorySeed: boolean
   commitMessage?: string
 }
 
-export interface ExportResponse {
+export interface ExportTemplateResponse {
   repoDir: string
-  exportedBots: string[]
-  exportedAutomations: number
-  skippedFiles: SecretFinding[]
+  slug: string
+  templateDir: string
+  hasMemorySeed: boolean
+  skippedFiles: SkippedFinding[]
+  hardcodedPaths: HardcodedPathFinding[]
   gitCommands: string
   message: string
 }
 
-export interface ApplyRequest {
+export interface InstantiateTemplateRequest {
+  slug: string
+  vars: Record<string, string>
+  targetFolder?: string
+  targetName?: string
+  includeMemorySeed: boolean
   restoreAutomations: boolean
-  botFolders: string[]
   autoRestart: boolean
 }
 
-export interface ApplyResponse {
+export interface InstantiateTemplateResponse {
   armed: boolean
   logPath: string
   planPath: string
@@ -94,8 +126,8 @@ declare module 'orca' {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginRequests {
     'sync.overview': { input: Record<string, never>; output: SyncOverview }
-    'sync.export': { input: ExportRequest; output: ExportResponse }
-    'sync.apply': { input: ApplyRequest; output: ApplyResponse }
+    'sync.exportTemplate': { input: ExportTemplateRequest; output: ExportTemplateResponse }
+    'sync.instantiateTemplate': { input: InstantiateTemplateRequest; output: InstantiateTemplateResponse }
     'sync.saveRepoConfig': {
       input: { repoUrl: string; branch: string; localRepoPath?: string }
       output: SyncOverview
