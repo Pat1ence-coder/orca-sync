@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -85,12 +86,49 @@ export const VALID_VAR_KEY = /^[a-z][a-z0-9_]*$/
 const PLACEHOLDER_REGEX = /\{\{([a-z][a-z0-9_]*)\}\}/g
 const CLEARABLE_PORTABLE_BOT_FIELDS = ['launch', 'permissionMode', 'avatarColor', 'avatarOutfit', 'sidebarOrder']
 
+function lstatOrNull(p) {
+  try {
+    return lstatSync(p)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return null
+    }
+    throw error
+  }
+}
+
 function isDirectoryPath(p) {
   try {
-    return statSync(p).isDirectory()
+    const st = lstatSync(p)
+    return !st.isSymbolicLink() && st.isDirectory()
   } catch {
     return false
   }
+}
+
+function isAllowedTemplateRelPath(scope, relPath) {
+  const normalized = posix.normalize(relPath)
+  if (!normalized || normalized === '.' || normalized.startsWith('..') || normalized.startsWith('/')) {
+    return false
+  }
+  if (scope === 'files') {
+    return normalized === 'SOUL.md' || normalized.startsWith('skills/')
+  }
+  if (scope === 'memory-seed') {
+    return normalized === 'MEMORY.md' || normalized.startsWith('memory/')
+  }
+  return false
+}
+
+export function assertValidTargetBotHome(targetHome) {
+  const st = lstatOrNull(targetHome)
+  if (st?.isSymbolicLink()) {
+    throw new Error(`Target bot directory must not be a symlink: ${targetHome}`)
+  }
+  if (st && !st.isDirectory()) {
+    throw new Error(`Target bot path exists and is not a directory: ${targetHome}`)
+  }
+  return st
 }
 
 function isProbablyUtf8Text(buf) {
@@ -126,6 +164,48 @@ export function findSecretsInText(text) {
       .replace(/_/g, ' ')
     if (SECRET_LINE_PATTERN.test(normalized)) {
       return `Secret assignment on line ${i + 1}`
+    }
+  }
+  return null
+}
+
+/** Recursively scans JSON string leaves and object keys without single-line JSON.stringify cross-field false positives. */
+export function findSecretsInJson(value) {
+  if (typeof value === 'string') {
+    return findSecretsInText(value)
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findSecretsInJson(item)
+      if (hit) {
+        return hit
+      }
+    }
+    return null
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, entryValue] of Object.entries(value)) {
+      const keyHit = findSecretsInText(key)
+      if (keyHit) {
+        return keyHit
+      }
+      if (typeof entryValue === 'string') {
+        const valHit = findSecretsInText(entryValue)
+        if (valHit) {
+          return valHit
+        }
+        if (entryValue.trim()) {
+          const normalizedKey = key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ')
+          if (SECRET_LINE_PATTERN.test(`${normalizedKey}: x`)) {
+            return `Secret assignment in key "${key}"`
+          }
+        }
+      } else {
+        const nestedHit = findSecretsInJson(entryValue)
+        if (nestedHit) {
+          return nestedHit
+        }
+      }
     }
   }
   return null
@@ -259,10 +339,16 @@ function sanitizeHttpToolUrl(rawUrl) {
 }
 
 function readExportableBotTools(botDir) {
-  const toolsPath = join(botDir, '.orca', 'bot-tools.json')
+  const orcaDir = join(botDir, '.orca')
+  const toolsPath = join(orcaDir, 'bot-tools.json')
   const tools = []
   const skipped = []
-  if (!existsSync(toolsPath) || lstatSync(toolsPath).isSymbolicLink()) {
+  const orcaStat = lstatOrNull(orcaDir)
+  if (!orcaStat || orcaStat.isSymbolicLink() || !orcaStat.isDirectory()) {
+    return { tools, skipped }
+  }
+  const toolsStat = lstatOrNull(toolsPath)
+  if (!toolsStat || toolsStat.isSymbolicLink() || !toolsStat.isFile()) {
     return { tools, skipped }
   }
   let parsed
@@ -373,10 +459,11 @@ function collectBotFiles(botDir, { withMemorySeed = false } = {}) {
         }
       }
 
+      const mode = st.mode & 0o777
       if (isMemory) {
-        memoryFiles.push({ relPath: relPosix, content: buf })
+        memoryFiles.push({ relPath: relPosix, content: buf, mode })
       } else {
-        templateFiles.push({ relPath: relPosix, content: buf })
+        templateFiles.push({ relPath: relPosix, content: buf, mode })
       }
     }
   }
@@ -512,6 +599,9 @@ export function exportBotTemplate(paths, botFolder, templateDir, options = {}, d
   }
 
   const sourceDir = join(paths.botsRoot, bot.folder)
+  if (lstatOrNull(sourceDir)?.isSymbolicLink()) {
+    throw new Error(`Source bot directory must not be a symlink: ${sourceDir}`)
+  }
   const allAutomations = Array.isArray(snap.values.automations) ? snap.values.automations : []
   const schedules = allAutomations
     .filter((a) => a?.bot?.botId === bot.id)
@@ -549,6 +639,9 @@ export function exportBotTemplate(paths, botFolder, templateDir, options = {}, d
     const dest = join(templateDir, 'files', ...file.relPath.split('/'))
     mkdirSync(dirname(dest), { recursive: true })
     writeFileSync(dest, file.content)
+    if (process.platform !== 'win32' && (file.mode & 0o111)) {
+      chmodSync(dest, file.mode)
+    }
   }
 
   let hasMemorySeed = false
@@ -559,12 +652,16 @@ export function exportBotTemplate(paths, botFolder, templateDir, options = {}, d
       const dest = join(templateDir, 'memory-seed', ...file.relPath.split('/'))
       mkdirSync(dirname(dest), { recursive: true })
       writeFileSync(dest, file.content)
+      if (process.platform !== 'win32' && (file.mode & 0o111)) {
+        chmodSync(dest, file.mode)
+      }
     }
   }
 
   const avatarPath = join(sourceDir, 'avatar.png')
   let hasAvatarFile = false
-  if (existsSync(avatarPath) && !lstatSync(avatarPath).isSymbolicLink()) {
+  const avatarStat = lstatOrNull(avatarPath)
+  if (avatarStat && !avatarStat.isSymbolicLink() && avatarStat.isFile()) {
     copyFileSync(avatarPath, join(templateDir, 'avatar.png'))
     hasAvatarFile = true
   }
@@ -613,11 +710,35 @@ export function validateBotTemplate(templateDir, options = {}) {
   const warnings = []
   const hardcodedPaths = []
 
+  const tplStat = lstatOrNull(templateDir)
+  if (!tplStat) {
+    return { ok: false, errors: [`Missing template directory: ${templateDir}`], warnings, hardcodedPaths, template: null }
+  }
+  if (tplStat.isSymbolicLink()) {
+    return {
+      ok: false,
+      errors: [`Template directory must not be a symlink: ${templateDir}`],
+      warnings,
+      hardcodedPaths,
+      template: null
+    }
+  }
+  if (!tplStat.isDirectory()) {
+    return {
+      ok: false,
+      errors: [`Template path is not a directory: ${templateDir}`],
+      warnings,
+      hardcodedPaths,
+      template: null
+    }
+  }
+
   const jsonPath = join(templateDir, 'template.json')
-  if (!existsSync(jsonPath)) {
+  const jsonStat = lstatOrNull(jsonPath)
+  if (!jsonStat) {
     return { ok: false, errors: [`Missing template.json in ${templateDir}`], warnings, hardcodedPaths, template: null }
   }
-  if (lstatSync(jsonPath).isSymbolicLink()) {
+  if (jsonStat.isSymbolicLink()) {
     return { ok: false, errors: ['template.json must not be a symlink'], warnings, hardcodedPaths, template: null }
   }
 
@@ -648,7 +769,7 @@ export function validateBotTemplate(templateDir, options = {}) {
     errors.push('template.bot.name must be a non-empty string')
   }
 
-  const templateJsonSecret = findSecretsInText(JSON.stringify(template))
+  const templateJsonSecret = findSecretsInJson(template)
   if (templateJsonSecret) {
     errors.push(`Potential secret detected in template.json (${templateJsonSecret})`)
   }
@@ -701,21 +822,41 @@ export function validateBotTemplate(templateDir, options = {}) {
   }
 
   const avatarPath = join(templateDir, 'avatar.png')
-  if (existsSync(avatarPath) && lstatSync(avatarPath).isSymbolicLink()) {
+  if (lstatOrNull(avatarPath)?.isSymbolicLink()) {
     errors.push('avatar.png must not be a symlink')
   }
 
-  const dirsToScan = [{ root: join(templateDir, 'files'), prefix: 'files/' }]
-  const memSeedDir = join(templateDir, 'memory-seed')
-  if (isDirectoryPath(memSeedDir)) {
-    dirsToScan.push({ root: memSeedDir, prefix: 'memory-seed/' })
+  const dirsToScan = []
+  const filesDir = join(templateDir, 'files')
+  const filesStat = lstatOrNull(filesDir)
+  if (filesStat?.isSymbolicLink()) {
+    errors.push('Template directory "files" must not be a symlink')
+  } else if (filesStat && !filesStat.isDirectory()) {
+    errors.push('Template entry "files" must be a directory')
+  } else if (filesStat?.isDirectory()) {
+    dirsToScan.push({ root: filesDir, prefix: 'files/', scope: 'files' })
   }
 
-  for (const { root, prefix } of dirsToScan) {
+  const memSeedDir = join(templateDir, 'memory-seed')
+  const memSeedStat = lstatOrNull(memSeedDir)
+  if (memSeedStat?.isSymbolicLink()) {
+    errors.push('Template directory "memory-seed" must not be a symlink')
+  } else if (memSeedStat && !memSeedStat.isDirectory()) {
+    errors.push('Template entry "memory-seed" must be a directory')
+  } else if (memSeedStat?.isDirectory()) {
+    dirsToScan.push({ root: memSeedDir, prefix: 'memory-seed/', scope: 'memory-seed' })
+  }
+
+  for (const { root, prefix, scope } of dirsToScan) {
     for (const item of listTreeFiles(root)) {
       const label = `${prefix}${item.relPath}`
       if (item.isSymlink) {
         errors.push(`Symlink is not allowed in template: ${label}`)
+        continue
+      }
+      if (!isAllowedTemplateRelPath(scope, item.relPath)) {
+        const allowedDesc = scope === 'files' ? 'SOUL.md and skills/**' : 'MEMORY.md and memory/**'
+        errors.push(`Disallowed path in template: ${label} (only ${allowedDesc} are allowed)`)
         continue
       }
       const name = item.relPath.split('/').pop() ?? ''
@@ -800,7 +941,7 @@ export function inspectTemplatesFolder(repoDir, localBotFolders = []) {
       continue
     }
     const dir = join(botsDir, entry.name)
-    if (!existsSync(join(dir, 'template.json'))) {
+    if (!lstatOrNull(join(dir, 'template.json'))) {
       continue
     }
     const check = validateBotTemplate(dir)
@@ -810,6 +951,7 @@ export function inspectTemplatesFolder(repoDir, localBotFolders = []) {
     }
     const t = check.template
     const defaultFolder = t.bot?.defaultFolder ?? t.slug ?? entry.name
+    const avatarStat = lstatOrNull(join(dir, 'avatar.png'))
     templates.push({
       slug: entry.name,
       templateDir: dir,
@@ -825,7 +967,7 @@ export function inspectTemplatesFolder(repoDir, localBotFolders = []) {
         notes: Array.isArray(t.requirements?.notes) ? t.requirements.notes : []
       },
       hasMemorySeed: isDirectoryPath(join(dir, 'memory-seed')) && countTreeFiles(join(dir, 'memory-seed')) > 0,
-      hasAvatarFile: Boolean(t.hasAvatarFile && existsSync(join(dir, 'avatar.png'))),
+      hasAvatarFile: Boolean(t.hasAvatarFile && avatarStat && !avatarStat.isSymbolicLink() && avatarStat.isFile()),
       skillCount: countTreeFiles(join(dir, 'files', 'skills')),
       toolCount: Array.isArray(t.tools) ? t.tools.length : 0,
       scheduleCount: Array.isArray(t.schedules) ? t.schedules.length : 0,
@@ -898,32 +1040,51 @@ function assertNoSymlinkInTargetPath(dstRoot, relSegments) {
   let cursor = dstRoot
   for (const seg of relSegments) {
     cursor = join(cursor, seg)
-    if (existsSync(cursor) && lstatSync(cursor).isSymbolicLink()) {
+    const st = lstatOrNull(cursor)
+    if (!st) {
+      break
+    }
+    if (st.isSymbolicLink()) {
       unlinkSync(cursor)
+      break
     }
   }
 }
 
-function copyTreeRendered(srcRoot, dstRoot, resolvedVars, declaredKeys) {
+function copyTreeRendered(srcRoot, dstRoot, resolvedVars, declaredKeys, allowedScope = null) {
   const writtenFiles = []
-  if (!isDirectoryPath(srcRoot)) {
+  const srcStat = lstatOrNull(srcRoot)
+  if (!srcStat) {
     return writtenFiles
+  }
+  if (srcStat.isSymbolicLink()) {
+    throw new Error(`Template source directory must not be a symlink: ${srcRoot}`)
+  }
+  if (!srcStat.isDirectory()) {
+    throw new Error(`Template source path is not a directory: ${srcRoot}`)
   }
   for (const item of listTreeFiles(srcRoot)) {
     if (item.isSymlink) {
-      continue
+      throw new Error(`Symlink is not allowed in template: ${item.relPath}`)
     }
     const safeRel = ensureSafeRelative(item.relPath)
+    if (allowedScope && !isAllowedTemplateRelPath(allowedScope, safeRel)) {
+      throw new Error(`Disallowed path in template ${allowedScope}/: ${safeRel}`)
+    }
     const segments = safeRel.split('/')
     const dstPath = join(dstRoot, ...segments)
     assertNoSymlinkInTargetPath(dstRoot, segments)
     mkdirSync(dirname(dstPath), { recursive: true })
+    const srcMode = statSync(item.fullPath).mode & 0o777
     const buf = readFileSync(item.fullPath)
     if (isProbablyUtf8Text(buf) && declaredKeys.size > 0) {
       const rendered = renderTemplateText(buf.toString('utf8'), resolvedVars, declaredKeys)
       writeFileSync(dstPath, rendered, 'utf8')
     } else {
       writeFileSync(dstPath, buf)
+    }
+    if (process.platform !== 'win32' && (srcMode & 0o111)) {
+      chmodSync(dstPath, srcMode)
     }
     writtenFiles.push(safeRel)
   }
@@ -954,7 +1115,9 @@ function mergeRestoredBotTools(targetHome, portableTools) {
   const orcaDir = join(targetHome, '.orca')
   const toolsPath = join(orcaDir, 'bot-tools.json')
   let existingServers = []
-  if (existsSync(toolsPath) && !lstatSync(toolsPath).isSymbolicLink()) {
+  const orcaStat = lstatOrNull(orcaDir)
+  const toolsStat = orcaStat && !orcaStat.isSymbolicLink() && orcaStat.isDirectory() ? lstatOrNull(toolsPath) : null
+  if (toolsStat && !toolsStat.isSymbolicLink() && toolsStat.isFile()) {
     try {
       const parsed = JSON.parse(readFileSync(toolsPath, 'utf8'))
       if (Array.isArray(parsed?.servers)) {
@@ -1026,6 +1189,7 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
   const allBots = mergeStoredBots(snap.values)
   const existingIdx = allBots.findIndex((b) => b.folder === folder)
   const targetHome = join(paths.botsRoot, folder)
+  const targetHomeStat = assertValidTargetBotHome(targetHome)
   const memSeedDir = join(templateDir, 'memory-seed')
   const willInjectMemory = Boolean(includeMemorySeed && isDirectoryPath(memSeedDir) && countTreeFiles(memSeedDir) > 0)
 
@@ -1088,8 +1252,9 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
 
   const now = Date.now()
   const rollbackDir = mkdtempSync(join(tmpdir(), 'orca-bot-rollback-'))
-  const existedBefore = existsSync(targetHome)
+  const existedBefore = Boolean(targetHomeStat)
   let restoredAutomations = 0
+  let targetMutated = false
 
   try {
     if (existedBefore) {
@@ -1117,17 +1282,19 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
       projectGroups.push(botsGroup)
     }
 
+    targetMutated = true
     mkdirSync(targetHome, { recursive: true })
+    assertNoSymlinkInTargetPath(targetHome, ['memory'])
     mkdirSync(join(targetHome, 'memory'), { recursive: true })
 
     // Clean stale skills on update so removed skills do not linger.
     const targetSkillsDir = join(targetHome, 'skills')
-    if (existsSync(targetSkillsDir)) {
+    if (lstatOrNull(targetSkillsDir)) {
       rmSync(targetSkillsDir, { recursive: true, force: true })
     }
 
     // Write rendered pure template files (SOUL.md, skills/**).
-    copyTreeRendered(join(templateDir, 'files'), targetHome, resolvedVars, declaredKeys)
+    copyTreeRendered(join(templateDir, 'files'), targetHome, resolvedVars, declaredKeys, 'files')
 
     // Inject optional memory-seed ONLY when explicitly requested; otherwise leave existing memory intact or create fresh MEMORY.md.
     if (willInjectMemory) {
@@ -1135,21 +1302,22 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
       rmSync(targetMemDir, { recursive: true, force: true })
       mkdirSync(targetMemDir, { recursive: true })
       const targetMemFile = join(targetHome, 'MEMORY.md')
-      if (existsSync(targetMemFile)) {
+      if (lstatOrNull(targetMemFile)) {
         rmSync(targetMemFile, { force: true })
       }
-      copyTreeRendered(memSeedDir, targetHome, resolvedVars, declaredKeys)
-    } else if (!existedBefore && !existsSync(join(targetHome, 'MEMORY.md'))) {
+      copyTreeRendered(memSeedDir, targetHome, resolvedVars, declaredKeys, 'memory-seed')
+    } else if (!existedBefore && !lstatOrNull(join(targetHome, 'MEMORY.md'))) {
       writeFileSync(join(targetHome, 'MEMORY.md'), '# Memory\n', 'utf8')
     }
 
     // Handle avatar.png safely.
     const srcAvatar = join(templateDir, 'avatar.png')
     const dstAvatar = join(targetHome, 'avatar.png')
-    if (template.hasAvatarFile && existsSync(srcAvatar) && !lstatSync(srcAvatar).isSymbolicLink()) {
+    const srcAvatarStat = lstatOrNull(srcAvatar)
+    if (template.hasAvatarFile && srcAvatarStat && !srcAvatarStat.isSymbolicLink() && srcAvatarStat.isFile()) {
       assertNoSymlinkInTargetPath(targetHome, ['avatar.png'])
       copyFileSync(srcAvatar, dstAvatar)
-    } else if (!template.hasAvatarFile && existsSync(dstAvatar)) {
+    } else if (!template.hasAvatarFile && lstatOrNull(dstAvatar)) {
       rmSync(dstAvatar, { force: true })
     }
 
@@ -1338,14 +1506,16 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
       requirements: template.requirements ?? { agents: [agent], clis: [], notes: [] }
     }
   } catch (error) {
-    try {
-      rmSync(targetHome, { recursive: true, force: true })
-      if (existedBefore) {
-        mkdirSync(targetHome, { recursive: true })
-        copyTreeRawSafe(join(rollbackDir, folder), targetHome)
+    if (targetMutated) {
+      try {
+        rmSync(targetHome, { recursive: true, force: true })
+        if (existedBefore) {
+          mkdirSync(targetHome, { recursive: true })
+          copyTreeRawSafe(join(rollbackDir, folder), targetHome)
+        }
+      } catch {
+        // Preserve original failure as primary error.
       }
-    } catch {
-      // Preserve original failure as primary error.
     }
     throw error
   } finally {
@@ -1376,12 +1546,37 @@ function sanitizeShellValue(value, label) {
   return str
 }
 
+const VALID_GIT_BRANCH_CHARS = /^[A-Za-z0-9._/@+-]+$/
+
 function assertSafeGitArg(value, label) {
   const str = sanitizeShellValue(value, label)
   if (str.startsWith('-')) {
     throw new Error(`${label} must not start with "-": ${str}`)
   }
   return str
+}
+
+function assertSafeGitBranch(value) {
+  const raw = String(value ?? '').trim()
+  if (!raw) {
+    throw new Error('Git branch cannot be empty')
+  }
+  if (raw.startsWith('-')) {
+    throw new Error(`Git branch must not start with "-": ${raw}`)
+  }
+  if (
+    !VALID_GIT_BRANCH_CHARS.test(raw) ||
+    raw === '@' ||
+    raw.startsWith('/') ||
+    raw.endsWith('/') ||
+    raw.includes('//') ||
+    raw.includes('..') ||
+    raw.includes('@{') ||
+    raw.split('/').some((seg) => !seg || seg.startsWith('.') || seg.endsWith('.') || seg.endsWith('.lock'))
+  ) {
+    throw new Error(`Invalid Git branch name: ${raw}`)
+  }
+  return raw
 }
 
 function quoteShellArg(value, plat = process.platform) {
@@ -1399,7 +1594,7 @@ export function buildExportGitCommands({
   commitMessage = '',
   platformName = process.platform
 }) {
-  const safeBranch = assertSafeGitArg(branch || 'main', 'Git branch')
+  const safeBranch = assertSafeGitBranch(branch || 'main')
   const safeUrl = repoUrl.trim() ? assertSafeGitArg(repoUrl.trim(), 'Repository URL') : ''
   const qDir = quoteShellArg(repoDir, platformName)
   const qBranch = quoteShellArg(safeBranch, platformName)
@@ -1412,14 +1607,21 @@ export function buildExportGitCommands({
     if (safeUrl) {
       lines.push(`git remote add origin ${quoteShellArg(safeUrl, platformName)}`)
     }
-  } else if (safeUrl) {
-    const qUrl = quoteShellArg(safeUrl, platformName)
+  } else {
+    if (safeUrl) {
+      const qUrl = quoteShellArg(safeUrl, platformName)
+      lines.push(
+        platformName === 'win32'
+          ? `git remote set-url origin ${qUrl}; if ($LASTEXITCODE -ne 0) { git remote add origin ${qUrl} }`
+          : `git remote set-url origin ${qUrl} || git remote add origin ${qUrl}`
+      )
+    }
+    const qLocalRef = quoteShellArg(`refs/heads/${safeBranch}`, platformName)
     lines.push(
       platformName === 'win32'
-        ? `git remote set-url origin ${qUrl}; if ($LASTEXITCODE -ne 0) { git remote add origin ${qUrl} }`
-        : `git remote set-url origin ${qUrl} || git remote add origin ${qUrl}`
+        ? `git show-ref --verify --quiet ${qLocalRef}; if ($LASTEXITCODE -eq 0) { git checkout ${qBranch} } else { git checkout -b ${qBranch} }`
+        : `if git show-ref --verify --quiet ${qLocalRef}; then git checkout ${qBranch}; else git checkout -b ${qBranch}; fi`
     )
-    lines.push(`git checkout -B ${qBranch}`)
   }
 
   lines.push('git status -s')
@@ -1441,7 +1643,7 @@ export function buildPullGitCommands({
   hasGitDir = false,
   platformName = process.platform
 }) {
-  const safeBranch = assertSafeGitArg(branch || 'main', 'Git branch')
+  const safeBranch = assertSafeGitBranch(branch || 'main')
   const safeUrl = repoUrl.trim() ? assertSafeGitArg(repoUrl.trim(), 'Repository URL') : ''
   const qDir = quoteShellArg(repoDir, platformName)
   const qBranch = quoteShellArg(safeBranch, platformName)
@@ -1456,8 +1658,13 @@ export function buildPullGitCommands({
           : `git remote set-url origin ${qUrl} || git remote add origin ${qUrl}`
       )
     }
-    lines.push(`git fetch origin ${qBranch}`)
-    lines.push(`git checkout -B ${qBranch} origin/${safeBranch}`)
+    const qLocalRef = quoteShellArg(`refs/heads/${safeBranch}`, platformName)
+    const qRemoteBranch = quoteShellArg(`origin/${safeBranch}`, platformName)
+    lines.push(
+      platformName === 'win32'
+        ? `git show-ref --verify --quiet ${qLocalRef}; if ($LASTEXITCODE -eq 0) { git checkout ${qBranch}; if ($LASTEXITCODE -eq 0) { git pull --ff-only origin ${qBranch} } } else { git fetch origin ${qBranch}; if ($LASTEXITCODE -eq 0) { git checkout -b ${qBranch} ${qRemoteBranch} } }`
+        : `if git show-ref --verify --quiet ${qLocalRef}; then git checkout ${qBranch} && git pull --ff-only origin ${qBranch}; else git fetch origin ${qBranch} && git checkout -b ${qBranch} ${qRemoteBranch}; fi`
+    )
     return lines.join('\n')
   }
 

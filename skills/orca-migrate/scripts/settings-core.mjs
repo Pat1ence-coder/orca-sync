@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { backupProfileDatabase, nodeSqliteDriver, readProfileSnapshot } from './orca-store.mjs'
-import { findHardcodedPathsInText, findSecretsInText } from './template-core.mjs'
+import { findHardcodedPathsInText, findSecretsInJson } from './template-core.mjs'
 
 export const SETTINGS_FORMAT_VERSION = 1
 
@@ -314,13 +314,12 @@ export function exportSettingsBundle(paths, outPath, options = {}, driver = node
     }
 
     const cleanValue = sanitizeSettingValue(key, rawSettings[key])
-    const serialized = JSON.stringify(cleanValue)
-    const secretHit = findSecretsInText(serialized)
+    const secretHit = findSecretsInJson({ [key]: cleanValue })
     if (secretHit) {
       skippedKeys.push({ key, reason: `Potential secret detected (${secretHit})` })
       continue
     }
-    for (const hit of findHardcodedPathsInText(serialized)) {
+    for (const hit of findHardcodedPathsInText(JSON.stringify(cleanValue))) {
       hardcodedPaths.push({ key, match: hit.match })
     }
     exported[key] = cleanValue
@@ -353,10 +352,16 @@ export function validateSettingsBundle(bundlePath) {
   const warnings = []
   const hardcodedPaths = []
 
-  if (!existsSync(bundlePath)) {
-    return { ok: false, errors: [`Settings file not found: ${bundlePath}`], warnings, hardcodedPaths, bundle: null }
+  let bundleStat
+  try {
+    bundleStat = lstatSync(bundlePath)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { ok: false, errors: [`Settings file not found: ${bundlePath}`], warnings, hardcodedPaths, bundle: null }
+    }
+    throw error
   }
-  if (lstatSync(bundlePath).isSymbolicLink()) {
+  if (bundleStat.isSymbolicLink()) {
     return { ok: false, errors: ['Settings file must not be a symlink'], warnings, hardcodedPaths, bundle: null }
   }
 
@@ -386,12 +391,11 @@ export function validateSettingsBundle(bundlePath) {
       errors.push(`Blocked host/account/internal key is not allowed in settings bundle: "${key}"`)
       continue
     }
-    const serialized = JSON.stringify(value)
-    const secretHit = findSecretsInText(serialized)
+    const secretHit = findSecretsInJson({ [key]: value })
     if (secretHit) {
       errors.push(`Potential secret detected in settings.${key} (${secretHit})`)
     }
-    for (const hit of findHardcodedPathsInText(serialized)) {
+    for (const hit of findHardcodedPathsInText(JSON.stringify(value))) {
       hardcodedPaths.push({ key, match: hit.match })
     }
   }

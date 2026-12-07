@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { detectRunningOrca, isPidAlive, resolveOrcaPaths } from './orca-store.mjs'
 import {
@@ -10,8 +10,10 @@ import {
 } from './settings-core.mjs'
 import {
   applyBotTemplateToProfile,
+  assertValidTargetBotHome,
   exportBotTemplate,
   listLocalBots,
+  VALID_BOT_FOLDER,
   validateBotTemplate
 } from './template-core.mjs'
 
@@ -237,16 +239,27 @@ async function main() {
     if (!templateDir) {
       throw new Error('Missing <template-dir>.')
     }
+    const resolvedTemplateDir = resolve(templateDir)
     const vars = readVarsFile(flags.vars)
+    const includeMemorySeed = Boolean(flags['include-memory-seed'])
     if (!flags['dry-run']) {
+      const validation = validateBotTemplate(resolvedTemplateDir, { vars, includeMemorySeed })
+      if (!validation.ok) {
+        throw new Error(`Template validation failed: ${validation.errors.join('; ')}`)
+      }
+      const folder = flags.folder?.trim() || validation.template.bot.defaultFolder || validation.template.slug
+      if (!VALID_BOT_FOLDER.test(folder)) {
+        throw new Error(`Invalid target bot folder "${folder}" (must match ${VALID_BOT_FOLDER})`)
+      }
+      assertValidTargetBotHome(join(paths.botsRoot, folder))
       await ensureOrcaStopped(paths, { stopOrcad: Boolean(flags['stop-orcad']) })
     }
-    const result = applyBotTemplateToProfile(paths, resolve(templateDir), {
+    const result = applyBotTemplateToProfile(paths, resolvedTemplateDir, {
       vars,
       targetFolder: flags.folder,
       targetName: flags.name,
       targetAgent: flags.agent,
-      includeMemorySeed: Boolean(flags['include-memory-seed']),
+      includeMemorySeed,
       restoreAutomations: Boolean(flags['restore-automations']),
       dryRun: Boolean(flags['dry-run'])
     })
@@ -302,11 +315,21 @@ async function main() {
     if (!bundlePath) {
       throw new Error('Missing <file>.')
     }
+    const resolvedBundlePath = resolve(bundlePath)
+    const categories = parseCsvList(flags.categories)
     if (!flags['dry-run']) {
+      const validation = validateSettingsBundle(resolvedBundlePath)
+      if (!validation.ok) {
+        throw new Error(`Settings validation failed: ${validation.errors.join('; ')}`)
+      }
+      for (const cat of categories) {
+        if (!ALL_SETTINGS_CATEGORIES.includes(cat)) {
+          throw new Error(`Unknown settings category "${cat}" (allowed: ${ALL_SETTINGS_CATEGORIES.join(', ')})`)
+        }
+      }
       await ensureOrcaStopped(paths, { stopOrcad: Boolean(flags['stop-orcad']) })
     }
-    const categories = parseCsvList(flags.categories)
-    const result = applySettingsBundleToProfile(paths, resolve(bundlePath), {
+    const result = applySettingsBundleToProfile(paths, resolvedBundlePath, {
       categories: categories.length > 0 ? categories : null,
       dryRun: Boolean(flags['dry-run'])
     })

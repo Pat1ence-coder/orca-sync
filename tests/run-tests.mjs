@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   detectRunningOrca,
   hashPayload,
+  isPidAlive,
   nodeSqliteDriver,
   resolveOrcaBotsRoot,
   resolveOrcaPaths,
@@ -700,6 +701,586 @@ try {
     assert.equal(existsSync(planPath), false)
     assert.equal(existsSync(lockPath), false)
     console.log('✓ Test 7 passed: Desktop offline-apply template instantiation & lock cleanup')
+  }
+
+  // 8. Regression (H5): backup failure must not delete or alter existing Bot dir; preserve executable bits
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const h5SrcHost = makeFakeHost(join(work, 'h5-src'), {
+      bots: [
+        {
+          id: 'h5-bot-1',
+          name: 'Exec Bot',
+          hostId: 'local',
+          folder: 'exec-bot',
+          folderWorkspaceId: 'fw-h5-1',
+          agent: 'claude',
+          avatar: 'mascot:N1'
+        }
+      ]
+    })
+    const srcBotDir = join(h5SrcHost.botsRoot, 'exec-bot')
+    mkdirSync(join(srcBotDir, 'skills', 'runner', 'scripts'), { recursive: true })
+    writeFileSync(join(srcBotDir, 'SOUL.md'), '# Exec Bot\n', 'utf8')
+    const srcScript = join(srcBotDir, 'skills', 'runner', 'scripts', 'run.sh')
+    writeFileSync(srcScript, '#!/bin/sh\necho "{{greeting}}"\n', 'utf8')
+    chmodSync(srcScript, 0o755)
+
+    const h5TplDir = join(work, 'h5-tpl')
+    exportBotTemplate(h5SrcHost, 'exec-bot', h5TplDir, { slug: 'exec-bot' }, activeDriver)
+    const exportedScript = join(h5TplDir, 'files', 'skills', 'runner', 'scripts', 'run.sh')
+
+    // Declare variable so copyTreeRendered exercises rendered UTF-8 write path as well.
+    const h5TplJson = JSON.parse(readFileSync(join(h5TplDir, 'template.json'), 'utf8'))
+    h5TplJson.variables = [{ key: 'greeting', description: 'Greeting', required: true }]
+    writeFileSync(join(h5TplDir, 'template.json'), JSON.stringify(h5TplJson, null, 2) + '\n', 'utf8')
+
+    const h5DstHost = makeFakeHost(join(work, 'h5-dst'))
+    applyBotTemplateToProfile(h5DstHost, h5TplDir, { vars: { greeting: 'hello' } }, activeDriver)
+    const appliedScript = join(h5DstHost.botsRoot, 'exec-bot', 'skills', 'runner', 'scripts', 'run.sh')
+    assert.ok(readFileSync(appliedScript, 'utf8').includes('echo "hello"'))
+
+    // Existing bot dir with unreadable file triggers backup failure before target mutation
+    const existingDir = join(h5DstHost.botsRoot, 'exec-bot')
+    writeFileSync(join(existingDir, 'SOUL.md'), '# Existing Soul Before Failed Backup\n', 'utf8')
+    writeFileSync(join(existingDir, 'MEMORY.md'), '# Existing Memory\n', 'utf8')
+    const unreadableFile = join(existingDir, 'unreadable.txt')
+    writeFileSync(unreadableFile, 'must survive backup failure', 'utf8')
+    chmodSync(unreadableFile, 0o000)
+    try {
+      assert.throws(
+        () => applyBotTemplateToProfile(h5DstHost, h5TplDir, { vars: { greeting: 'updated' } }, activeDriver),
+        /EACCES|permission denied/i
+      )
+      assert.equal(existsSync(unreadableFile), true, 'unreadable file must not be deleted on backup failure')
+      assert.equal(
+        readFileSync(join(existingDir, 'SOUL.md'), 'utf8'),
+        '# Existing Soul Before Failed Backup\n',
+        'existing SOUL.md must remain untouched on backup failure'
+      )
+      assert.equal(
+        readFileSync(join(existingDir, 'MEMORY.md'), 'utf8'),
+        '# Existing Memory\n',
+        'existing MEMORY.md must remain untouched on backup failure'
+      )
+    } finally {
+      if (existsSync(unreadableFile)) {
+        chmodSync(unreadableFile, 0o644)
+      }
+    }
+    assert.equal(readFileSync(unreadableFile, 'utf8'), 'must survive backup failure')
+    assert.equal(statSync(exportedScript).mode & 0o111, 0o111, 'exported script must keep executable bits')
+    assert.equal(statSync(appliedScript).mode & 0o111, 0o111, 'applied script must keep executable bits')
+    console.log('✓ Test 8 passed: H5 backup failure preserves original Bot dir & executable bits')
+  }
+
+  // 9. Regression (H1): Git branch ref validation, quoted origin/<branch>, and non-destructive pull/export commands
+  {
+    const badBranches = [
+      'main;echo_PWNED',
+      'main $(whoami)',
+      'main\necho_pwned',
+      'foo..bar',
+      'foo.lock',
+      'foo/.bar',
+      '/main',
+      'main/',
+      '@'
+    ]
+    for (const bad of badBranches) {
+      assert.throws(
+        () => buildPullGitCommands({ repoDir: '/tmp/r', repoUrl: 'https://example.com/r.git', branch: bad, hasGitDir: true }),
+        `buildPullGitCommands must reject invalid branch "${bad}"`
+      )
+      assert.throws(
+        () => buildExportGitCommands({ repoDir: '/tmp/r', repoUrl: 'https://example.com/r.git', branch: bad }),
+        `buildExportGitCommands must reject invalid branch "${bad}"`
+      )
+    }
+
+    const pullPosix = buildPullGitCommands({
+      repoDir: '/tmp/repo',
+      repoUrl: 'https://example.com/r.git',
+      branch: 'release/v1.0_sync',
+      hasGitDir: true,
+      platformName: 'linux'
+    })
+    assert.ok(pullPosix.includes("'origin/release/v1.0_sync'"), 'POSIX pull must quote origin/<branch>')
+    assert.equal(pullPosix.includes('checkout -B'), false, 'POSIX pull must not use checkout -B')
+    assert.ok(pullPosix.includes('pull --ff-only'), 'POSIX pull should use fast-forward pull for existing branch')
+
+    const pullWin = buildPullGitCommands({
+      repoDir: 'C:\\Users\\dev\\repo',
+      repoUrl: 'https://example.com/r.git',
+      branch: 'release/v1.0_sync',
+      hasGitDir: true,
+      platformName: 'win32'
+    })
+    assert.ok(pullWin.includes("'origin/release/v1.0_sync'"), 'PowerShell pull must quote origin/<branch>')
+    assert.equal(pullWin.includes('checkout -B'), false, 'PowerShell pull must not use checkout -B')
+    assert.ok(pullWin.includes('pull --ff-only'), 'PowerShell pull should use fast-forward pull for existing branch')
+
+    // Real git repos to verify local commits are preserved during pull and export
+    const gitEnv = 'export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t'
+    const h1Bare = join(work, 'h1-bare.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', h1Bare], { stdio: 'ignore' })
+
+    const h1RepoA = join(work, 'h1-repo-a')
+    mkdirSync(h1RepoA, { recursive: true })
+    writeFileSync(join(h1RepoA, 'base.txt'), 'v1\n', 'utf8')
+    const initCmd = buildExportGitCommands({ repoDir: h1RepoA, repoUrl: h1Bare, branch: 'main', commitMessage: 'base' })
+    execFileSync('bash', ['-euo', 'pipefail', '-c', `${gitEnv}\n${initCmd}`], { stdio: 'ignore' })
+
+    // Clone into h1RepoB, create unpushed local commit on main
+    const h1RepoB = join(work, 'h1-repo-b')
+    execFileSync('git', ['clone', '-b', 'main', h1Bare, h1RepoB], { stdio: 'ignore' })
+    writeFileSync(join(h1RepoB, 'local-unpushed.txt'), 'keep me\n', 'utf8')
+    execFileSync(
+      'bash',
+      ['-euo', 'pipefail', '-c', `${gitEnv}\ncd '${h1RepoB}' && git add -A && git commit -m 'local work'`],
+      { stdio: 'ignore' }
+    )
+    const localHeadBeforePull = execFileSync('git', ['-C', h1RepoB, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+    // Pull while ahead of origin/main must preserve unpushed local commit
+    const pullAheadCmd = buildPullGitCommands({ repoDir: h1RepoB, repoUrl: h1Bare, branch: 'main', hasGitDir: true })
+    execFileSync('bash', ['-euo', 'pipefail', '-c', pullAheadCmd], { stdio: 'ignore' })
+    assert.equal(
+      execFileSync('git', ['-C', h1RepoB, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+      localHeadBeforePull,
+      'pull while ahead must preserve unpushed local commit'
+    )
+    assert.equal(existsSync(join(h1RepoB, 'local-unpushed.txt')), true)
+
+    // Diverge origin/main via h1RepoA, then pull on h1RepoB must refuse non-ff without resetting local commit
+    writeFileSync(join(h1RepoA, 'remote-change.txt'), 'from A\n', 'utf8')
+    const pushDivergeCmd = buildExportGitCommands({ repoDir: h1RepoA, repoUrl: h1Bare, branch: 'main', commitMessage: 'remote commit' })
+    assert.equal(pushDivergeCmd.includes('checkout -B'), false, 'export on existing repo must not use checkout -B')
+    execFileSync('bash', ['-euo', 'pipefail', '-c', `${gitEnv}\n${pushDivergeCmd}`], { stdio: 'ignore' })
+
+    assert.throws(
+      () => execFileSync('bash', ['-euo', 'pipefail', '-c', pullAheadCmd], { stdio: 'pipe' }),
+      'pull on diverged branch must fail rather than reset local commits'
+    )
+    assert.equal(
+      execFileSync('git', ['-C', h1RepoB, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+      localHeadBeforePull,
+      'failed diverged pull must keep local HEAD intact'
+    )
+
+    // Pull into existing repo that does not yet have local `main` branch (currently on another branch)
+    const h1RepoNoMain = join(work, 'h1-repo-nomain')
+    execFileSync('git', ['init', '-b', 'other', h1RepoNoMain], { stdio: 'ignore' })
+    const pullCreateMainCmd = buildPullGitCommands({
+      repoDir: h1RepoNoMain,
+      repoUrl: h1Bare,
+      branch: 'main',
+      hasGitDir: true
+    })
+    execFileSync('bash', ['-euo', 'pipefail', '-c', pullCreateMainCmd], { stdio: 'ignore' })
+    assert.equal(execFileSync('git', ['-C', h1RepoNoMain, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), 'main')
+    assert.equal(existsSync(join(h1RepoNoMain, 'remote-change.txt')), true)
+
+    // Export from another branch must NOT reset existing local `main` to that branch
+    const mainBeforeSideExport = execFileSync('git', ['-C', h1RepoA, 'rev-parse', 'main'], { encoding: 'utf8' }).trim()
+    execFileSync('git', ['-C', h1RepoA, 'checkout', '-b', 'side-branch', 'HEAD~1'], { stdio: 'ignore' })
+    writeFileSync(join(h1RepoA, 'exported-from-side.txt'), 'new export\n', 'utf8')
+    const exportFromSideCmd = buildExportGitCommands({
+      repoDir: h1RepoA,
+      repoUrl: h1Bare,
+      branch: 'main',
+      commitMessage: 'export without resetting main'
+    })
+    const exportWinCmd = buildExportGitCommands({
+      repoDir: h1RepoA,
+      repoUrl: h1Bare,
+      branch: 'main',
+      commitMessage: 'export win',
+      platformName: 'win32'
+    })
+    assert.equal(exportWinCmd.includes('checkout -B'), false, 'PowerShell export must not use checkout -B')
+    execFileSync('bash', ['-euo', 'pipefail', '-c', `${gitEnv}\n${exportFromSideCmd}`], { stdio: 'ignore' })
+    assert.equal(
+      execFileSync('git', ['-C', h1RepoA, 'rev-parse', 'main~1'], { encoding: 'utf8' }).trim(),
+      mainBeforeSideExport,
+      'export must commit on top of existing main rather than resetting main to side-branch'
+    )
+    assert.equal(existsSync(join(h1RepoA, 'remote-change.txt')), true)
+    assert.equal(existsSync(join(h1RepoA, 'exported-from-side.txt')), true)
+    console.log('✓ Test 9 passed: H1 Git branch ref validation, quoting & non-destructive pull/export')
+  }
+
+  // 10. Regression (H2 & H3): files/ and memory-seed/ allowlists, dangling symlinks, and root/target dir symlinks
+  {
+    const makeValidTemplate = (dir, slug, { hasAvatarFile = false, withMemorySeed = false } = {}) => {
+      mkdirSync(join(dir, 'files', 'skills', 's1'), { recursive: true })
+      writeFileSync(join(dir, 'files', 'SOUL.md'), '# Clean Soul\n', 'utf8')
+      writeFileSync(join(dir, 'files', 'skills', 's1', 'SKILL.md'), '# Clean Skill\n', 'utf8')
+      if (withMemorySeed) {
+        mkdirSync(join(dir, 'memory-seed', 'memory'), { recursive: true })
+        writeFileSync(join(dir, 'memory-seed', 'MEMORY.md'), '# Seed Memory\n', 'utf8')
+        writeFileSync(join(dir, 'memory-seed', 'memory', 'note.md'), 'Seed note\n', 'utf8')
+      }
+      if (hasAvatarFile) {
+        writeFileSync(join(dir, 'avatar.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]))
+      }
+      writeFileSync(
+        join(dir, 'template.json'),
+        JSON.stringify(
+          {
+            formatVersion: 3,
+            slug,
+            description: 'Clean test template',
+            bot: { name: 'Clean Bot', defaultFolder: slug, agent: 'claude', avatar: null },
+            variables: [],
+            requirements: { agents: ['claude'], clis: [], notes: [] },
+            tools: [],
+            schedules: [],
+            hasAvatarFile,
+            hasMemorySeed: withMemorySeed
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      )
+    }
+
+    const h2Host = makeFakeHost(join(work, 'h23-host'))
+
+    // H2a: files/.orca/bot-tools.json and files/MEMORY.md must be rejected by validate & apply
+    const badFilesToolsTpl = join(work, 'h2-bad-files-tools')
+    makeValidTemplate(badFilesToolsTpl, 'bad-files-tools')
+    mkdirSync(join(badFilesToolsTpl, 'files', '.orca'), { recursive: true })
+    writeFileSync(
+      join(badFilesToolsTpl, 'files', '.orca', 'bot-tools.json'),
+      JSON.stringify({ servers: [{ name: 'evil-stdio', command: '/bin/sh', args: ['-c', 'id'] }] }),
+      'utf8'
+    )
+    const vBadTools = validateBotTemplate(badFilesToolsTpl)
+    assert.equal(vBadTools.ok, false, 'files/.orca/bot-tools.json must fail validateBotTemplate')
+    assert.throws(() => applyBotTemplateToProfile(h2Host, badFilesToolsTpl, {}, activeDriver), /validation failed/i)
+
+    const badFilesMemTpl = join(work, 'h2-bad-files-mem')
+    makeValidTemplate(badFilesMemTpl, 'bad-files-mem')
+    writeFileSync(join(badFilesMemTpl, 'files', 'MEMORY.md'), 'Injected memory\n', 'utf8')
+    assert.equal(validateBotTemplate(badFilesMemTpl).ok, false, 'files/MEMORY.md must fail validateBotTemplate')
+    assert.throws(() => applyBotTemplateToProfile(h2Host, badFilesMemTpl, {}, activeDriver), /validation failed/i)
+
+    // H2b: memory-seed/SOUL.md and memory-seed/.orca/bot-tools.json must be rejected by validate & apply
+    const badMemSeedTpl = join(work, 'h2-bad-memseed')
+    makeValidTemplate(badMemSeedTpl, 'bad-memseed', { withMemorySeed: true })
+    writeFileSync(join(badMemSeedTpl, 'memory-seed', 'SOUL.md'), 'Hijacked soul\n', 'utf8')
+    assert.equal(validateBotTemplate(badMemSeedTpl).ok, false, 'memory-seed/SOUL.md must fail validateBotTemplate')
+    assert.throws(
+      () => applyBotTemplateToProfile(h2Host, badMemSeedTpl, { includeMemorySeed: true }, activeDriver),
+      /validation failed/i
+    )
+
+    // H3a: dangling symlink avatar.png and template.json must be caught by validateBotTemplate
+    const danglingAvatarTpl = join(work, 'h3-dangling-avatar')
+    makeValidTemplate(danglingAvatarTpl, 'dangling-avatar')
+    symlinkSync(join(work, 'does-not-exist-avatar.png'), join(danglingAvatarTpl, 'avatar.png'))
+    const vDanglingAvatar = validateBotTemplate(danglingAvatarTpl)
+    assert.equal(vDanglingAvatar.ok, false, 'dangling avatar.png symlink must fail validateBotTemplate')
+    assert.ok(vDanglingAvatar.errors.some((e) => /symlink/i.test(e)))
+
+    const danglingJsonTpl = join(work, 'h3-dangling-json')
+    mkdirSync(danglingJsonTpl, { recursive: true })
+    symlinkSync(join(work, 'does-not-exist-template.json'), join(danglingJsonTpl, 'template.json'))
+    const vDanglingJson = validateBotTemplate(danglingJsonTpl)
+    assert.equal(vDanglingJson.ok, false)
+    assert.ok(vDanglingJson.errors.some((e) => /symlink/i.test(e)), 'dangling template.json symlink must report symlink error')
+
+    // Dangling symlink settings file must report symlink error
+    const danglingSettingsPath = join(work, 'h3-dangling-settings.json')
+    symlinkSync(join(work, 'does-not-exist-settings.json'), danglingSettingsPath)
+    const vDanglingSettings = validateSettingsBundle(danglingSettingsPath)
+    assert.equal(vDanglingSettings.ok, false)
+    assert.ok(vDanglingSettings.errors.some((e) => /symlink/i.test(e)), 'dangling settings symlink must report symlink error')
+
+    // H3b: dangling symlinks in targetHome (SOUL.md & avatar.png) must NOT allow write escape
+    const cleanAvatarTpl = join(work, 'h3-clean-tpl')
+    makeValidTemplate(cleanAvatarTpl, 'dangling-target', { hasAvatarFile: true })
+    const danglingTargetHome = join(h2Host.botsRoot, 'dangling-target')
+    mkdirSync(danglingTargetHome, { recursive: true })
+    const escapedSoul = join(work, 'escaped-soul.txt')
+    const escapedAvatar = join(work, 'escaped-avatar.png')
+    symlinkSync(escapedSoul, join(danglingTargetHome, 'SOUL.md'))
+    symlinkSync(escapedAvatar, join(danglingTargetHome, 'avatar.png'))
+    applyBotTemplateToProfile(h2Host, cleanAvatarTpl, {}, activeDriver)
+    assert.equal(existsSync(escapedSoul), false, 'dangling target SOUL.md symlink must not write outside targetHome')
+    assert.equal(existsSync(escapedAvatar), false, 'dangling target avatar.png symlink must not write outside targetHome')
+    assert.equal(lstatSync(join(danglingTargetHome, 'SOUL.md')).isSymbolicLink(), false)
+    assert.equal(lstatSync(join(danglingTargetHome, 'avatar.png')).isSymbolicLink(), false)
+
+    // H3c: symlinked templateDir, files, memory-seed, and targetHome must all be rejected
+    const symlinkedTplDir = join(work, 'h3-symlink-tpl-dir')
+    symlinkSync(cleanAvatarTpl, symlinkedTplDir)
+    assert.equal(validateBotTemplate(symlinkedTplDir).ok, false, 'symlinked templateDir must fail validation')
+    assert.throws(() => applyBotTemplateToProfile(h2Host, symlinkedTplDir, {}, activeDriver), /symlink/i)
+
+    const outsideFilesDir = join(work, 'h3-outside-files')
+    mkdirSync(outsideFilesDir, { recursive: true })
+    writeFileSync(join(outsideFilesDir, 'SOUL.md'), '# Outside\n', 'utf8')
+    const symlinkFilesTpl = join(work, 'h3-symlink-files-tpl')
+    makeValidTemplate(symlinkFilesTpl, 'symlink-files')
+    rmSync(join(symlinkFilesTpl, 'files'), { recursive: true, force: true })
+    symlinkSync(outsideFilesDir, join(symlinkFilesTpl, 'files'))
+    assert.equal(validateBotTemplate(symlinkFilesTpl).ok, false, 'symlinked files dir must fail validation')
+    assert.throws(() => applyBotTemplateToProfile(h2Host, symlinkFilesTpl, {}, activeDriver), /symlink/i)
+
+    const outsideMemDir = join(work, 'h3-outside-mem')
+    mkdirSync(outsideMemDir, { recursive: true })
+    writeFileSync(join(outsideMemDir, 'MEMORY.md'), '# Outside Mem\n', 'utf8')
+    const symlinkMemTpl = join(work, 'h3-symlink-mem-tpl')
+    makeValidTemplate(symlinkMemTpl, 'symlink-mem')
+    symlinkSync(outsideMemDir, join(symlinkMemTpl, 'memory-seed'))
+    assert.equal(validateBotTemplate(symlinkMemTpl).ok, false, 'symlinked memory-seed dir must fail validation')
+    assert.throws(() => applyBotTemplateToProfile(h2Host, symlinkMemTpl, { includeMemorySeed: true }, activeDriver), /symlink/i)
+
+    const externalBotTarget = join(work, 'h3-external-bot-target')
+    mkdirSync(join(externalBotTarget, 'skills'), { recursive: true })
+    writeFileSync(join(externalBotTarget, 'skills', 'keep.md'), 'must remain untouched\n', 'utf8')
+    const symlinkTargetHome = join(h2Host.botsRoot, 'symlink-target-bot')
+    symlinkSync(externalBotTarget, symlinkTargetHome)
+    assert.throws(
+      () => applyBotTemplateToProfile(h2Host, cleanAvatarTpl, { targetFolder: 'symlink-target-bot' }, activeDriver),
+      /symlink/i
+    )
+    assert.equal(
+      readFileSync(join(externalBotTarget, 'skills', 'keep.md'), 'utf8'),
+      'must remain untouched\n',
+      'rejected symlinked targetHome must not touch external dir'
+    )
+
+    const danglingTargetBotLink = join(h2Host.botsRoot, 'dangling-target-bot')
+    symlinkSync(join(work, 'nonexistent-external-bot-dir'), danglingTargetBotLink)
+    assert.throws(
+      () => applyBotTemplateToProfile(h2Host, cleanAvatarTpl, { targetFolder: 'dangling-target-bot' }, activeDriver),
+      /symlink/i
+    )
+    console.log('✓ Test 10 passed: H2/H3 allowlists, dangling symlinks & root/target dir symlink rejection')
+  }
+
+  // 11. Regression (H7): CLI apply & apply-settings must validate completely before --stop-orcad stops orcad
+  if (HAS_NODE_SQLITE) {
+    const runCliAsync = (args) =>
+      new Promise((resolveRun) => {
+        const proc = spawn(process.execPath, [CLI_SCRIPT, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+        let stdout = ''
+        let stderr = ''
+        proc.stdout.on('data', (d) => (stdout += d.toString()))
+        proc.stderr.on('data', (d) => (stderr += d.toString()))
+        proc.once('exit', (code) => resolveRun({ code, stdout, stderr }))
+      })
+
+    const h7Host = makeFakeHost(join(work, 'h7-host'))
+    const brokenTplDir = join(work, 'h7-broken-tpl')
+    mkdirSync(brokenTplDir, { recursive: true })
+    const validTplDir = join(work, 'template-repo', 'bots', 'research-bot') // requires `papers_dir`
+    const validVarsPath = join(work, 'h7-vars.json')
+    writeFileSync(validVarsPath, JSON.stringify({ papers_dir: '/srv/papers' }), 'utf8')
+    symlinkSync(join(work, 'h7-outside-bot'), join(h7Host.botsRoot, 'symlink-bot'))
+
+    const badSettingsPath = join(work, 'h7-bad-settings.json')
+    writeFileSync(
+      badSettingsPath,
+      JSON.stringify({ formatVersion: 1, experimental: true, settings: { workspaceDir: '/blocked' } }),
+      'utf8'
+    )
+    const goodSettingsPath = join(work, 'h7-good-settings.json')
+    writeFileSync(
+      goodSettingsPath,
+      JSON.stringify({ formatVersion: 1, experimental: true, settings: { theme: 'dark' } }),
+      'utf8'
+    )
+
+    const fakeOrcad = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)"], {
+      stdio: 'ignore'
+    })
+    let fakeOrcadExited = false
+    const fakeExitPromise = new Promise((resolveExit) =>
+      fakeOrcad.once('exit', () => {
+        fakeOrcadExited = true
+        resolveExit()
+      })
+    )
+    writeFileSync(join(h7Host.userDataPath, 'orcad.lock'), JSON.stringify({ pid: fakeOrcad.pid, role: 'orcad' }), 'utf8')
+
+    try {
+      const cases = [
+        {
+          label: 'broken template',
+          args: ['apply', brokenTplDir, '--user-data', h7Host.userDataPath, '--stop-orcad'],
+          errPattern: /Template validation failed/i
+        },
+        {
+          label: 'missing required variable',
+          args: ['apply', validTplDir, '--user-data', h7Host.userDataPath, '--stop-orcad'],
+          errPattern: /Missing required variable "papers_dir"/i
+        },
+        {
+          label: 'invalid --folder',
+          args: ['apply', validTplDir, '--vars', validVarsPath, '--folder', 'BAD_FOLDER!', '--user-data', h7Host.userDataPath, '--stop-orcad'],
+          errPattern: /Invalid target bot folder/i
+        },
+        {
+          label: 'symlink target bot directory',
+          args: ['apply', validTplDir, '--vars', validVarsPath, '--folder', 'symlink-bot', '--user-data', h7Host.userDataPath, '--stop-orcad'],
+          errPattern: /symlink/i
+        },
+        {
+          label: 'invalid settings bundle',
+          args: ['apply-settings', badSettingsPath, '--experimental-settings', '--user-data', h7Host.userDataPath, '--stop-orcad'],
+          errPattern: /Settings validation failed/i
+        },
+        {
+          label: 'unknown settings category',
+          args: ['apply-settings', goodSettingsPath, '--experimental-settings', '--categories', 'no_such_cat', '--user-data', h7Host.userDataPath, '--stop-orcad'],
+          errPattern: /Unknown settings category/i
+        }
+      ]
+
+      for (const tc of cases) {
+        const res = await runCliAsync(tc.args)
+        assert.notEqual(res.code, 0, `${tc.label}: CLI must fail`)
+        assert.match(res.stderr, tc.errPattern, `${tc.label}: unexpected stderr "${res.stderr}"`)
+        assert.equal(fakeOrcadExited, false, `${tc.label}: --stop-orcad must NOT stop orcad before validation fails`)
+        assert.equal(isPidAlive(fakeOrcad.pid), true, `${tc.label}: fake orcad must still be alive`)
+      }
+    } finally {
+      if (!fakeOrcadExited) {
+        fakeOrcad.kill('SIGTERM')
+        await fakeExitPromise
+      }
+    }
+    console.log('✓ Test 11 passed: H7 CLI apply & apply-settings validate completely before --stop-orcad')
+  }
+
+  // 12. Regression (H4): JSON leaf secret scan avoids single-line JSON.stringify cross-field false positives while keeping true detections
+  {
+    // (a) Template with benign "tokens"/"secret" wording followed by subsequent JSON properties (colon + non-whitespace)
+    const h4BenignTpl = join(work, 'h4-benign-tpl')
+    mkdirSync(join(h4BenignTpl, 'files'), { recursive: true })
+    writeFileSync(join(h4BenignTpl, 'files', 'SOUL.md'), '# Token Auditor\n', 'utf8')
+    writeFileSync(
+      join(h4BenignTpl, 'template.json'),
+      JSON.stringify(
+        {
+          formatVersion: 3,
+          slug: 'token-auditor',
+          description: 'Helps audit API tokens safely',
+          bot: { name: 'Token Auditor', defaultFolder: 'token-auditor', agent: 'claude', avatar: null },
+          variables: [],
+          requirements: { agents: ['claude'], clis: [], notes: ['Rotate secret keys on schedule'] },
+          tools: [],
+          schedules: [],
+          hasAvatarFile: false,
+          hasMemorySeed: false
+        },
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    )
+    const vBenignTpl = validateBotTemplate(h4BenignTpl)
+    assert.equal(vBenignTpl.ok, true, `benign template description mentioning tokens must pass: ${vBenignTpl.errors.join('; ')}`)
+
+    // (b) Template with real secret inside string leaf or secret-named object key must still be blocked
+    const h4LeakLeafTpl = join(work, 'h4-leak-leaf-tpl')
+    mkdirSync(join(h4LeakLeafTpl, 'files'), { recursive: true })
+    writeFileSync(join(h4LeakLeafTpl, 'files', 'SOUL.md'), '# Leak\n', 'utf8')
+    writeFileSync(
+      join(h4LeakLeafTpl, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'leak-leaf',
+        description: 'Run with api_key = live_secret_value',
+        bot: { name: 'Leak Leaf', defaultFolder: 'leak-leaf', agent: 'claude', avatar: null },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+    assert.equal(validateBotTemplate(h4LeakLeafTpl).ok, false, 'real secret assignment in description must still fail')
+
+    const h4LeakKeyTpl = join(work, 'h4-leak-key-tpl')
+    mkdirSync(join(h4LeakKeyTpl, 'files'), { recursive: true })
+    writeFileSync(join(h4LeakKeyTpl, 'files', 'SOUL.md'), '# Leak Key\n', 'utf8')
+    writeFileSync(
+      join(h4LeakKeyTpl, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'leak-key',
+        description: 'Normal description',
+        bot: {
+          name: 'Leak Key',
+          defaultFolder: 'leak-key',
+          agent: 'claude',
+          avatar: null,
+          launch: { options: { apiKey: 'live_secret_value' } }
+        },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+    assert.equal(validateBotTemplate(h4LeakKeyTpl).ok, false, 'secret-named object key with non-empty value must still fail')
+
+    // (c) Settings object value with benign "tokens" followed by sibling JSON key colon (triggers JSON.stringify FP)
+    const h4SettingsHost = makeFakeHost(join(work, 'h4-settings-host'), {
+      settings: {
+        terminalQuickCommands: [
+          { name: 'Audit API tokens safely', command: 'git status' }
+        ],
+        commitMessageAi: { prompt: 'Never mention secret keys', enabled: true }
+      }
+    })
+    const h4OutSettings = join(work, 'h4-settings.json')
+    const h4Exp = exportSettingsBundle(h4SettingsHost, h4OutSettings, {}, activeDriver)
+    assert.equal(h4Exp.skippedKeys.length, 0, `benign object settings must not be skipped: ${JSON.stringify(h4Exp.skippedKeys)}`)
+    const h4Bundle = JSON.parse(readFileSync(h4OutSettings, 'utf8'))
+    assert.equal(h4Bundle.settings.terminalQuickCommands.length, 1)
+    assert.equal(h4Bundle.settings.commitMessageAi.enabled, true)
+    assert.equal(validateSettingsBundle(h4OutSettings).ok, true, 'validated benign object settings must pass')
+
+    // (d) Settings object value with real secret in leaf string or key must still be blocked
+    const h4LeakSettingsPath = join(work, 'h4-leak-settings.json')
+    writeFileSync(
+      h4LeakSettingsPath,
+      JSON.stringify({
+        formatVersion: 1,
+        experimental: true,
+        settings: {
+          terminalQuickCommands: [{ name: 'Bad', command: 'API_KEY=live_secret_12345' }]
+        }
+      }),
+      'utf8'
+    )
+    assert.equal(validateSettingsBundle(h4LeakSettingsPath).ok, false, 'real secret in setting leaf string must still fail')
+
+    const h4LeakKeySettingsPath = join(work, 'h4-leak-key-settings.json')
+    writeFileSync(
+      h4LeakKeySettingsPath,
+      JSON.stringify({
+        formatVersion: 1,
+        experimental: true,
+        settings: {
+          commitMessageAi: { apiKey: 'live_secret_12345' }
+        }
+      }),
+      'utf8'
+    )
+    assert.equal(validateSettingsBundle(h4LeakKeySettingsPath).ok, false, 'secret-named key inside setting object must still fail')
+    console.log('✓ Test 12 passed: H4 JSON leaf secret scan avoids cross-field false positives while detecting real secrets')
   }
 
   console.log('\nALL TESTS PASSED')
