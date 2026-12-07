@@ -81,6 +81,7 @@ export interface SyncOverview {
   autoRestartOnApply: boolean
   canAutoRestart: boolean
   localBots: LocalBotSummary[]
+  existingBotFolders?: string[]
   pullCommands: string
   templates: BotTemplateSummary[]
   templatesError: string | null

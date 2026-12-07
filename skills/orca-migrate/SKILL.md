@@ -90,6 +90,7 @@ Use this workflow on the target machine (macOS/Windows/Linux Desktop or remote S
 3. **Single concise user confirmation**
    Ask the user to confirm in one turn:
    - Values for required variables (and any optional overrides: `--folder`, `--name`, `--agent` for multi-instance use).
+   - If the target folder already exists in the profile DB or on disk under `botsRoot`: whether to overwrite it explicitly (`--update`, default refuses overwriting existing folders) or pick a new `--folder`.
    - Whether to inject `memory-seed/` (`--include-memory-seed`, default `false` = pure template).
    - Whether to restore recurring schedules (`--restore-automations`, always created paused).
 
@@ -99,7 +100,7 @@ Use this workflow on the target machine (macOS/Windows/Linux Desktop or remote S
    <skill-dir>/scripts/orca-bot-sync apply <repo>/bots/<slug> \
      --vars /tmp/orca-vars.json \
      [--folder <folder>] [--name <name>] [--agent <agent>] \
-     [--include-memory-seed] [--restore-automations] \
+     [--update] [--include-memory-seed] [--restore-automations] \
      --dry-run --json
    ```
    Verify `errors` is empty and review the rendered plan.
@@ -107,12 +108,12 @@ Use this workflow on the target machine (macOS/Windows/Linux Desktop or remote S
 5. **Safe offline apply**
    - Re-check `status --json`.
    - If Desktop is running: ask the user to quit Orca Desktop, then verify `safeToApplyOffline: true`.
-   - If remote `orcad` is running: ask the user to **disconnect this SSH host in Orca Desktop first**, then run with `--stop-orcad`:
+   - If remote `orcad` is running: ask the user to **disconnect this SSH host in Orca Desktop first**, then run with `--stop-orcad` (add `--update` only when intentionally overwriting an existing Bot folder in DB or on disk):
      ```bash
      <skill-dir>/scripts/orca-bot-sync apply <repo>/bots/<slug> \
        --vars /tmp/orca-vars.json \
        [--folder <folder>] [--name <name>] [--agent <agent>] \
-       [--include-memory-seed] [--restore-automations] \
+       [--update] [--include-memory-seed] [--restore-automations] \
        [--stop-orcad] --json
      ```
    - Remove the temporary `/tmp/orca-vars.json` file.

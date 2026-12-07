@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -77,12 +77,23 @@ async function buildOverview(orca) {
   const paths = resolveOrcaPaths()
   const config = await readPluginConfig(orca)
   const localBots = listLocalBots(paths)
+  let existingBotFolders = []
+  if (existsSync(paths.botsRoot)) {
+    try {
+      const botsRootStat = lstatSync(paths.botsRoot)
+      if (!botsRootStat.isSymbolicLink() && botsRootStat.isDirectory()) {
+        existingBotFolders = readdirSync(paths.botsRoot).sort()
+      }
+    } catch {
+      // Ignore unreadable botsRoot during overview scan; instantiate validates strictly.
+    }
+  }
   const hasGitDir = existsSync(join(config.localRepoPath, '.git'))
   const relaunch = resolveRelaunchTarget(process.execPath, process.env, process.platform)
 
   const inspected = inspectTemplatesFolder(
     config.localRepoPath,
-    localBots.map((b) => b.folder)
+    Array.from(new Set([...localBots.map((b) => b.folder), ...existingBotFolders]))
   )
 
   let pullCommands = ''
@@ -115,6 +126,7 @@ async function buildOverview(orca) {
     autoRestartOnApply: config.autoRestartOnApply,
     canAutoRestart: relaunch !== null,
     localBots,
+    existingBotFolders,
     pullCommands,
     templates: inspected.templates,
     templatesError,
@@ -246,11 +258,16 @@ export default async function activate(orca) {
       const autoRestart = Boolean(requestedAutoRestart && relaunch !== null)
 
       const hostTarget = resolveOrcaHostTarget(paths.userDataPath, process.ppid)
+      if (autoRestart && (!hostTarget.verified || !hostTarget.pid)) {
+        throw new Error(
+          `无法验证 Orca 桌面主进程身份（${hostTarget.reason ?? 'unknown'}），已拒绝自动发送退出信号；请关闭自动重启并手动退出 Orca。`
+        )
+      }
       const planPath = join(tmpdir(), `orca-bot-template-plan-${randomUUID()}.json`)
       const plan = {
-        orcaPid: hostTarget.pid,
-        orcaPidSource: hostTarget.source,
-        orcaIdentity: hostTarget.identity,
+        orcaPid: hostTarget.verified ? hostTarget.pid : null,
+        orcaPidSource: hostTarget.verified ? hostTarget.source : null,
+        orcaIdentity: hostTarget.verified ? hostTarget.identity : null,
         platform: process.platform,
         relaunch,
         initialDelayMs: 400,
@@ -285,7 +302,14 @@ export default async function activate(orca) {
         if (!child.pid) {
           throw new Error('无法启动离线执行脚本（offline-apply.mjs）。')
         }
-        updateApplyLockOwned(applyLockPath, lock.token, { pid: child.pid, stage: 'waiting' })
+        if (!updateApplyLockOwned(applyLockPath, lock.token, { pid: child.pid, stage: 'waiting' })) {
+          try {
+            process.kill(child.pid, 'SIGTERM')
+          } catch {
+            // Ignore if helper already exited.
+          }
+          throw new Error('离线应用锁所有权已丢失，已中止启动。')
+        }
         child.unref()
       } finally {
         closeSync(logFd)

@@ -2,10 +2,11 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
-  checkActiveApplyLock,
+  acquireApplyLockAtomic,
   detectRunningOrca,
   isPidAlive,
   readProfileSnapshot,
+  releaseApplyLockOwned,
   resolveApplyLockPath,
   resolveOrcaPaths,
   verifyProcessIdentityForSignal
@@ -62,12 +63,17 @@ function parseCsvList(raw) {
     .filter(Boolean)
 }
 
-function assertNoActivePluginApplyLock() {
-  const activeLock = checkActiveApplyLock(resolveApplyLockPath())
-  if (activeLock) {
-    throw new Error(
-      `Another offline apply task is active (PID ${activeLock.pid}, lock ${activeLock.lockPath}); aborting to avoid concurrent DB writes.`
-    )
+function acquireCliApplyLock(command) {
+  const lockPath = resolveApplyLockPath()
+  try {
+    return acquireApplyLockAtomic(lockPath, { source: 'cli', command })
+  } catch (error) {
+    if (error?.code === 'APPLY_LOCK_ACTIVE') {
+      throw new Error(
+        `Another offline apply task is active (${error.activePid ? `PID ${error.activePid}, ` : ''}lock ${lockPath}); aborting to avoid concurrent DB writes.`
+      )
+    }
+    throw error
   }
 }
 
@@ -318,8 +324,24 @@ async function main() {
           `Target bot folder "${folder}" already exists. Pass --update to overwrite it, or pass --folder <new-folder> to create a separate instance.`
         )
       }
-      assertNoActivePluginApplyLock()
-      await ensureOrcaStopped(paths, { stopOrcad: Boolean(flags['stop-orcad']) })
+      const applyLock = acquireCliApplyLock('apply')
+      try {
+        await ensureOrcaStopped(paths, { stopOrcad: Boolean(flags['stop-orcad']) })
+        const result = applyBotTemplateToProfile(paths, resolvedTemplateDir, {
+          vars,
+          targetFolder: flags.folder,
+          targetName: flags.name,
+          targetAgent: flags.agent,
+          includeMemorySeed,
+          restoreAutomations: Boolean(flags['restore-automations']),
+          allowUpdate: Boolean(flags.update),
+          dryRun: false
+        })
+        printResult(result, flags.json)
+      } finally {
+        releaseApplyLockOwned(applyLock.lockPath, { token: applyLock.token })
+      }
+      return
     }
     const result = applyBotTemplateToProfile(paths, resolvedTemplateDir, {
       vars,
@@ -329,7 +351,7 @@ async function main() {
       includeMemorySeed,
       restoreAutomations: Boolean(flags['restore-automations']),
       allowUpdate: Boolean(flags.update),
-      dryRun: Boolean(flags['dry-run'])
+      dryRun: true
     })
     printResult(result, flags.json)
     return
@@ -395,12 +417,22 @@ async function main() {
           throw new Error(`Unknown settings category "${cat}" (allowed: ${ALL_SETTINGS_CATEGORIES.join(', ')})`)
         }
       }
-      assertNoActivePluginApplyLock()
-      await ensureOrcaStopped(paths, { stopOrcad: Boolean(flags['stop-orcad']) })
+      const applyLock = acquireCliApplyLock('apply-settings')
+      try {
+        await ensureOrcaStopped(paths, { stopOrcad: Boolean(flags['stop-orcad']) })
+        const result = applySettingsBundleToProfile(paths, resolvedBundlePath, {
+          categories: categories.length > 0 ? categories : null,
+          dryRun: false
+        })
+        printResult(result, flags.json)
+      } finally {
+        releaseApplyLockOwned(applyLock.lockPath, { token: applyLock.token })
+      }
+      return
     }
     const result = applySettingsBundleToProfile(paths, resolvedBundlePath, {
       categories: categories.length > 0 ? categories : null,
-      dryRun: Boolean(flags['dry-run'])
+      dryRun: true
     })
     printResult(result, flags.json)
     return

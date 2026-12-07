@@ -246,7 +246,12 @@ function TemplatesTab({ data }: { data: SyncOverview }) {
   const currentVars = read(varDrafts)
   const selectedTpl = data.templates.find((t) => t.slug === currentSlug) ?? null
   const folderState = selectedTpl
-    ? resolveTargetFolderState(read(targetFolderDraft), selectedTpl.defaultFolder, data.localBots)
+    ? resolveTargetFolderState(
+        read(targetFolderDraft),
+        selectedTpl.defaultFolder,
+        data.localBots,
+        data.existingBotFolders ?? []
+      )
     : null
   const targetExists = folderState?.existsLocally ?? false
   const effectiveTargetFolder = folderState?.effectiveFolder ?? ''

@@ -1,18 +1,24 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  acquireApplyLockAtomic,
+  acquireProfileStateMaintenanceLock,
+  checkActiveApplyLock,
   detectRunningOrca,
   hashPayload,
   isPidAlive,
   nodeSqliteDriver,
+  releaseApplyLockOwned,
   resolveOrcaBotsRoot,
+  resolveOrcaHostTarget,
   resolveOrcaPaths,
-  resolveOrcaUserDataPath
+  resolveOrcaUserDataPath,
+  verifyProcessIdentityForSignal
 } from '../skills/orca-migrate/scripts/orca-store.mjs'
 import {
   applySettingsBundleToProfile,
@@ -26,13 +32,15 @@ import {
   expandLocalPath,
   exportBotTemplate,
   findHardcodedPathsInText,
+  findSecretsInJson,
   findSecretsInText,
   inspectTemplatesFolder,
   listLocalBots,
   partitionStoredBots,
   renderTemplateText,
   VALID_BOT_FOLDER,
-  validateBotTemplate
+  validateBotTemplate,
+  validatePngAvatarBuffer
 } from '../skills/orca-migrate/scripts/template-core.mjs'
 import { resolveTargetFolderState, syncTemplateVarsOnRescan } from '../src/panel-state.ts'
 import { resolveRelaunchTarget, runOfflineApply } from '../worker/offline-apply.mjs'
@@ -209,6 +217,115 @@ function makeFakeHost(rootDir, { profileId = 'local-default', bots = [], botsNew
   }
   initProfileDb(dbPath, docs)
   return { userDataPath, profileId, profileDir, dbPath, botsRoot }
+}
+
+function readCurrentStartTicks(pid) {
+  if (process.platform !== 'linux') return null
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const idx = stat.lastIndexOf(')')
+    return idx === -1 ? null : (stat.slice(idx + 1).trim().split(/\s+/)[19] ?? null)
+  } catch {
+    return null
+  }
+}
+
+function readCurrentBootId() {
+  if (process.platform !== 'linux') return null
+  try {
+    return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null
+  } catch {
+    return null
+  }
+}
+
+function readCurrentMachineId() {
+  if (process.platform !== 'linux') return null
+  try {
+    return readFileSync('/etc/machine-id', 'utf8').trim() || null
+  } catch {
+    return null
+  }
+}
+
+function readCurrentPidNs() {
+  if (process.platform !== 'linux') return null
+  try {
+    return readlinkSync('/proc/self/ns/pid')
+  } catch {
+    return null
+  }
+}
+
+function spawnFakeOrcad(rootDir, { exitDelayMs = 0 } = {}) {
+  const scriptDir = join(rootDir, `fake-orcad-${randomUUID().slice(0, 8)}`)
+  mkdirSync(scriptDir, { recursive: true })
+  const scriptPath = join(scriptDir, 'orcad-server.js')
+  writeFileSync(
+    scriptPath,
+    `process.on('SIGTERM', () => setTimeout(() => process.exit(0), ${exitDelayMs})); setInterval(() => {}, 1000);\n`,
+    'utf8'
+  )
+  const proc = spawn(process.execPath, [scriptPath], { stdio: 'ignore' })
+  let exited = false
+  const exitPromise = new Promise((resolveExit) =>
+    proc.once('exit', () => {
+      exited = true
+      resolveExit()
+    })
+  )
+  const ticks = readCurrentStartTicks(proc.pid)
+  const bootId = readCurrentBootId()
+  return {
+    proc,
+    get exited() {
+      return exited
+    },
+    exitPromise,
+    lockRecord: {
+      pid: proc.pid,
+      role: 'orcad',
+      ...(bootId ? { bootId } : {}),
+      ...(ticks ? { linuxStartTicks: ticks } : {}),
+      startedAtMs: Date.now()
+    }
+  }
+}
+
+function spawnFakeOrcaDesktop(rootDir) {
+  const binDir = join(rootDir, `fake-desktop-${randomUUID().slice(0, 8)}`)
+  mkdirSync(binDir, { recursive: true })
+  const desktopBin = join(binDir, process.platform === 'win32' ? 'orca-desktop.exe' : 'orca-desktop')
+  if (process.platform !== 'win32') {
+    symlinkSync(process.execPath, desktopBin)
+  }
+  const proc = spawn(
+    process.platform === 'win32' ? process.execPath : desktopBin,
+    ['-e', "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)"],
+    { stdio: 'ignore' }
+  )
+  let exited = false
+  const exitPromise = new Promise((resolveExit) =>
+    proc.once('exit', () => {
+      exited = true
+      resolveExit()
+    })
+  )
+  const ticks = readCurrentStartTicks(proc.pid)
+  const bootId = readCurrentBootId()
+  return {
+    proc,
+    get exited() {
+      return exited
+    },
+    exitPromise,
+    runtimeRecord: {
+      pid: proc.pid,
+      startedAt: new Date().toISOString(),
+      ...(bootId ? { bootId } : {}),
+      ...(ticks ? { linuxStartTicks: ticks } : {})
+    }
+  }
 }
 
 const work = mkdtempSync(join(tmpdir(), 'orca-migrate-test-'))
@@ -638,39 +755,47 @@ try {
     )
 
     // Export via CLI -> validate -> apply with live fake orcad guard
+    const cliSyncHome = join(work, 'cli-sync-home')
+    mkdirSync(cliSyncHome, { recursive: true })
+    const cliEnv = { ...process.env, ORCA_SYNC_HOME: cliSyncHome, ORCA_USER_DATA_PATH: cliHost.userDataPath }
     const cliTplDir = join(work, 'cli-repo', 'bots', 'cli-bot')
-    execFileSync(process.execPath, [CLI_SCRIPT, 'export', 'cli-bot', '--out', cliTplDir, '--user-data', cliHost.userDataPath, '--json'])
-    const valOut = JSON.parse(execFileSync(process.execPath, [CLI_SCRIPT, 'validate', cliTplDir, '--json'], { encoding: 'utf8' }))
+    execFileSync(process.execPath, [CLI_SCRIPT, 'export', 'cli-bot', '--out', cliTplDir, '--user-data', cliHost.userDataPath, '--json'], { env: cliEnv })
+    const valOut = JSON.parse(execFileSync(process.execPath, [CLI_SCRIPT, 'validate', cliTplDir, '--json'], { encoding: 'utf8', env: cliEnv }))
     assert.equal(valOut.ok, true)
 
     const targetCliHost = makeFakeHost(join(work, 'cli-target'))
-    const fakeOrcad = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)"], {
-      stdio: 'ignore'
-    })
-    const fakeExited = new Promise((resolveExit) => fakeOrcad.once('exit', resolveExit))
-    writeFileSync(join(targetCliHost.userDataPath, 'orcad.lock'), JSON.stringify({ pid: fakeOrcad.pid, role: 'orcad' }), 'utf8')
+    const fakeOrcad = spawnFakeOrcad(work)
+    writeFileSync(join(targetCliHost.userDataPath, 'orcad.lock'), JSON.stringify(fakeOrcad.lockRecord), 'utf8')
 
-    // Without --stop-orcad: must refuse
-    assert.throws(
-      () => execFileSync(process.execPath, [CLI_SCRIPT, 'apply', cliTplDir, '--user-data', targetCliHost.userDataPath], { stdio: 'pipe' }),
-      /orcad is running/i
-    )
+    try {
+      // Without --stop-orcad: must refuse
+      assert.throws(
+        () => execFileSync(process.execPath, [CLI_SCRIPT, 'apply', cliTplDir, '--user-data', targetCliHost.userDataPath], { stdio: 'pipe', env: cliEnv }),
+        /orcad is running/i
+      )
 
-    // With --stop-orcad: async spawn so parent can reap fakeOrcad after SIGTERM
-    const applyProc = spawn(
-      process.execPath,
-      [CLI_SCRIPT, 'apply', cliTplDir, '--user-data', targetCliHost.userDataPath, '--stop-orcad', '--json'],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
-    )
-    let stdout = ''
-    let stderr = ''
-    applyProc.stdout.on('data', (d) => (stdout += d.toString()))
-    applyProc.stderr.on('data', (d) => (stderr += d.toString()))
-    const [code] = await Promise.all([new Promise((r) => applyProc.once('exit', r)), fakeExited])
-    assert.equal(code, 0, `CLI apply --stop-orcad failed: ${stderr}`)
-    const applyRes = JSON.parse(stdout)
-    assert.equal(applyRes.folder, 'cli-bot')
-    assert.equal(listLocalBots(targetCliHost, activeDriver).length, 1)
+      // With --stop-orcad: async spawn so parent can reap fakeOrcad after SIGTERM
+      const applyProc = spawn(
+        process.execPath,
+        [CLI_SCRIPT, 'apply', cliTplDir, '--user-data', targetCliHost.userDataPath, '--stop-orcad', '--json'],
+        { stdio: ['ignore', 'pipe', 'pipe'], env: cliEnv }
+      )
+      let stdout = ''
+      let stderr = ''
+      applyProc.stdout.on('data', (d) => (stdout += d.toString()))
+      applyProc.stderr.on('data', (d) => (stderr += d.toString()))
+      const code = await new Promise((r) => applyProc.once('exit', r))
+      assert.equal(code, 0, `CLI apply --stop-orcad failed: ${stderr}`)
+      await fakeOrcad.exitPromise
+      const applyRes = JSON.parse(stdout)
+      assert.equal(applyRes.folder, 'cli-bot')
+      assert.equal(listLocalBots(targetCliHost, activeDriver).length, 1)
+    } finally {
+      if (!fakeOrcad.exited) {
+        fakeOrcad.proc.kill('SIGTERM')
+        await fakeOrcad.exitPromise
+      }
+    }
     console.log('✓ Test 6 passed: CLI wrapper, experimental settings gate & orcad --stop-orcad guard')
   }
 
@@ -1079,9 +1204,14 @@ try {
 
   // 11. Regression (H7): CLI apply & apply-settings must validate completely before --stop-orcad stops orcad
   if (HAS_NODE_SQLITE) {
+    const h7SyncHome = join(work, 'h7-sync-home')
+    mkdirSync(h7SyncHome, { recursive: true })
     const runCliAsync = (args) =>
       new Promise((resolveRun) => {
-        const proc = spawn(process.execPath, [CLI_SCRIPT, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+        const proc = spawn(process.execPath, [CLI_SCRIPT, ...args], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, ORCA_SYNC_HOME: h7SyncHome }
+        })
         let stdout = ''
         let stderr = ''
         proc.stdout.on('data', (d) => (stdout += d.toString()))
@@ -1110,17 +1240,8 @@ try {
       'utf8'
     )
 
-    const fakeOrcad = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)"], {
-      stdio: 'ignore'
-    })
-    let fakeOrcadExited = false
-    const fakeExitPromise = new Promise((resolveExit) =>
-      fakeOrcad.once('exit', () => {
-        fakeOrcadExited = true
-        resolveExit()
-      })
-    )
-    writeFileSync(join(h7Host.userDataPath, 'orcad.lock'), JSON.stringify({ pid: fakeOrcad.pid, role: 'orcad' }), 'utf8')
+    const fakeOrcad = spawnFakeOrcad(work)
+    writeFileSync(join(h7Host.userDataPath, 'orcad.lock'), JSON.stringify(fakeOrcad.lockRecord), 'utf8')
 
     try {
       const cases = [
@@ -1160,13 +1281,13 @@ try {
         const res = await runCliAsync(tc.args)
         assert.notEqual(res.code, 0, `${tc.label}: CLI must fail`)
         assert.match(res.stderr, tc.errPattern, `${tc.label}: unexpected stderr "${res.stderr}"`)
-        assert.equal(fakeOrcadExited, false, `${tc.label}: --stop-orcad must NOT stop orcad before validation fails`)
-        assert.equal(isPidAlive(fakeOrcad.pid), true, `${tc.label}: fake orcad must still be alive`)
+        assert.equal(fakeOrcad.exited, false, `${tc.label}: --stop-orcad must NOT stop orcad before validation fails`)
+        assert.equal(isPidAlive(fakeOrcad.proc.pid), true, `${tc.label}: fake orcad must still be alive`)
       }
     } finally {
-      if (!fakeOrcadExited) {
-        fakeOrcad.kill('SIGTERM')
-        await fakeExitPromise
+      if (!fakeOrcad.exited) {
+        fakeOrcad.proc.kill('SIGTERM')
+        await fakeOrcad.exitPromise
       }
     }
     console.log('✓ Test 11 passed: H7 CLI apply & apply-settings validate completely before --stop-orcad')
@@ -1300,40 +1421,6 @@ try {
 
   // 13. Regression (H6): .profile-state-access protocol, restarting marker, stale orcad.lock, process identity, atomic worker/CLI locks & offline-apply safety
   if (HAS_NODE_SQLITE) {
-    const readCurrentStartTicks = (pid) => {
-      if (process.platform !== 'linux') return null
-      try {
-        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
-        const idx = stat.lastIndexOf(')')
-        return idx === -1 ? null : (stat.slice(idx + 1).trim().split(/\s+/)[19] ?? null)
-      } catch {
-        return null
-      }
-    }
-    const readCurrentBootId = () => {
-      if (process.platform !== 'linux') return null
-      try {
-        return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null
-      } catch {
-        return null
-      }
-    }
-    const readCurrentMachineId = () => {
-      if (process.platform !== 'linux') return null
-      try {
-        return readFileSync('/etc/machine-id', 'utf8').trim() || null
-      } catch {
-        return null
-      }
-    }
-    const readCurrentPidNs = () => {
-      if (process.platform !== 'linux') return null
-      try {
-        return readlinkSync('/proc/self/ns/pid')
-      } catch {
-        return null
-      }
-    }
     const writeParticipantOwner = (userDataPath, pid) => {
       const token = randomUUID()
       const dir = join(userDataPath, '.profile-state-access', 'participants', token)
@@ -1535,7 +1622,12 @@ try {
         }),
         'utf8'
       )
-      writeFileSync(join(workerHost.userDataPath, 'orca-runtime.json'), JSON.stringify({ pid: process.pid }), 'utf8')
+      const fakeDesktop = spawnFakeOrcaDesktop(work)
+      writeFileSync(
+        join(workerHost.userDataPath, 'orca-runtime.json'),
+        JSON.stringify(fakeDesktop.runtimeRecord),
+        'utf8'
+      )
 
       const workerScript = `
         import activate from ${JSON.stringify(join(ROOT_DIR, 'worker', 'main.mjs'))};
@@ -1574,31 +1666,43 @@ try {
           hasLockToken: Boolean(plan?.lockToken)
         }));
       `
-      const out = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', workerScript], {
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            HOME: workerHome,
-            ORCA_SYNC_HOME: workerSyncHome,
-            ORCA_USER_DATA_PATH: workerHost.userDataPath
-          }
-        }).trim()
-      )
-      // Clean up any spawned detached offline-apply waiting for parent PID
-      const lockPath = join(workerSyncHome, 'apply.lock')
-      if (existsSync(lockPath)) {
-        try {
-          const lk = JSON.parse(readFileSync(lockPath, 'utf8'))
-          if (lk?.pid && lk.pid !== process.pid && isPidAlive(lk.pid)) {
-            process.kill(lk.pid, 'SIGTERM')
-          }
-        } catch {}
+      let out
+      try {
+        out = JSON.parse(
+          execFileSync(process.execPath, ['--input-type=module', '-e', workerScript], {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              HOME: workerHome,
+              ORCA_SYNC_HOME: workerSyncHome,
+              ORCA_USER_DATA_PATH: workerHost.userDataPath
+            }
+          }).trim()
+        )
+      } finally {
+        // Clean up any spawned detached offline-apply waiting for fakeDesktop PID
+        const lockPath = join(workerSyncHome, 'apply.lock')
+        if (existsSync(lockPath)) {
+          try {
+            const lk = JSON.parse(readFileSync(lockPath, 'utf8'))
+            if (lk?.pid && lk.pid !== process.pid && isPidAlive(lk.pid)) {
+              process.kill(lk.pid, 'SIGTERM')
+              const waitKill = Date.now() + 2000
+              while (isPidAlive(lk.pid) && Date.now() < waitKill) {
+                await new Promise((r) => setTimeout(r, 20))
+              }
+            }
+          } catch {}
+        }
+        if (!fakeDesktop.exited) {
+          fakeDesktop.proc.kill('SIGTERM')
+          await fakeDesktop.exitPromise
+        }
       }
       assert.equal(out.r1Status, 'fulfilled', 'first worker instantiate call should succeed')
       assert.equal(out.r2Status, 'rejected', 'concurrent second worker instantiate call must fail atomic lock')
       assert.match(out.r2Reason, /正在等待执行|lock|重复触发/i)
-      assert.equal(out.planOrcaPid, process.pid, 'worker plan must prefer alive PID from orca-runtime.json')
+      assert.equal(out.planOrcaPid, fakeDesktop.proc.pid, 'worker plan must prefer verified PID from orca-runtime.json')
     }
 
     // (g) offline-apply.mjs: own-lock deletion check, pre-write detectRunningOrca recheck, relaunch error listener & receipt failure does not block relaunch
@@ -1629,8 +1733,13 @@ try {
         }),
         'utf8'
       )
-      await runOfflineApply(planForeign, { driver: activeDriver, settleMs: 0 })
+      await assert.rejects(
+        () => runOfflineApply(planForeign, { driver: activeDriver, settleMs: 0 }),
+        /ownership|lock/i,
+        'offline-apply must abort when apply.lock is owned by another token'
+      )
       assert.equal(existsSync(foreignLockPath), true, 'offline-apply must NOT delete another owner lock file')
+      assert.equal(listLocalBots(offHost, activeDriver).length, 0, 'offline-apply must NOT mutate DB when lock ownership is lost')
 
       // Pre-write detectRunningOrca recheck refuses write if Orca restarted / is running
       const runningOffHost = makeFakeHost(join(work, 'h6-off-running'))
@@ -2143,6 +2252,1053 @@ try {
       /Invalid target bot folder/i
     )
     console.log('✓ Test 16 passed: M5 strict UTF-8 copy, writeDocuments missing-DB/revision guards & Windows reserved names')
+  }
+
+  // 17. Regression (F1): maintenance lock acquired BEFORE snapshot read; interleaved writers & revision conflict blocked
+  if (HAS_NODE_SQLITE) {
+    const f1TplA = join(work, 'f1-tpl-a')
+    mkdirSync(join(f1TplA, 'files'), { recursive: true })
+    writeFileSync(join(f1TplA, 'files', 'SOUL.md'), '# Bot A\n', 'utf8')
+    writeFileSync(
+      join(f1TplA, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'f1-bot-a',
+        description: 'F1 test bot A',
+        bot: { name: 'F1 Bot A', defaultFolder: 'f1-bot-a', agent: 'claude', avatar: null },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+
+    // (a) Bot apply holds maintenance lock during readDocuments so a compliant concurrent writer cannot interleave
+    const f1BotHost = makeFakeHost(join(work, 'f1-bot-host'))
+    let botLockHeldDuringRead = false
+    let concurrentBotLockBlocked = false
+    const f1BotSpyDriver = {
+      readDocuments(dbPath, domains) {
+        botLockHeldDuringRead = existsSync(join(f1BotHost.userDataPath, '.profile-state-access', 'maintenance'))
+        try {
+          const second = acquireProfileStateMaintenanceLock(f1BotHost.userDataPath)
+          second.release()
+        } catch {
+          concurrentBotLockBlocked = true
+        }
+        return activeDriver.readDocuments(dbPath, domains)
+      },
+      writeDocuments: activeDriver.writeDocuments
+    }
+    applyBotTemplateToProfile(f1BotHost, f1TplA, {}, f1BotSpyDriver)
+    assert.equal(botLockHeldDuringRead, true, 'maintenance lock must be acquired BEFORE bot readProfileSnapshot')
+    assert.equal(concurrentBotLockBlocked, true, 'compliant second writer must be blocked from acquiring lock during read-modify-write')
+    assert.equal(existsSync(join(f1BotHost.userDataPath, '.profile-state-access', 'maintenance')), false)
+
+    // (b) Settings apply holds maintenance lock during readDocuments
+    const f1SetHost = makeFakeHost(join(work, 'f1-set-host'), { settings: { theme: 'light', branchPrefix: 'old/' } })
+    const f1SetBundle = join(work, 'f1-set-bundle.json')
+    writeFileSync(f1SetBundle, JSON.stringify({ formatVersion: 1, experimental: true, settings: { theme: 'dark' } }), 'utf8')
+    let setLockHeldDuringRead = false
+    let concurrentSetLockBlocked = false
+    const f1SetSpyDriver = {
+      readDocuments(dbPath, domains) {
+        setLockHeldDuringRead = existsSync(join(f1SetHost.userDataPath, '.profile-state-access', 'maintenance'))
+        try {
+          const second = acquireProfileStateMaintenanceLock(f1SetHost.userDataPath)
+          second.release()
+        } catch {
+          concurrentSetLockBlocked = true
+        }
+        return activeDriver.readDocuments(dbPath, domains)
+      },
+      writeDocuments: activeDriver.writeDocuments
+    }
+    applySettingsBundleToProfile(f1SetHost, f1SetBundle, {}, f1SetSpyDriver)
+    assert.equal(setLockHeldDuringRead, true, 'maintenance lock must be acquired BEFORE settings readProfileSnapshot')
+    assert.equal(concurrentSetLockBlocked, true, 'compliant second settings writer must be blocked during read-modify-write')
+    assert.equal(existsSync(join(f1SetHost.userDataPath, '.profile-state-access', 'maintenance')), false)
+
+    // (c) Defense-in-depth expectedRevision blocks stale overwrite even if an uncooperative process bumped DB revision
+    const f1RevHost = makeFakeHost(join(work, 'f1-rev-host'), { settings: { theme: 'light' } })
+    const uncooperativeBotDriver = {
+      readDocuments(dbPath, domains) {
+        const snap = activeDriver.readDocuments(dbPath, domains)
+        // Simulate an uncooperative external commit bumping revision right after read
+        activeDriver.writeDocuments(dbPath, {
+          bots: [
+            {
+              id: 'external-bot-1',
+              name: 'External Bot',
+              hostId: 'local',
+              folder: 'external-bot',
+              folderWorkspaceId: 'fw-ext-1',
+              agent: 'claude',
+              avatar: null,
+              paused: false,
+              notifications: { needsPermission: true, taskComplete: true, couldNotFinish: true },
+              members: [],
+              slack: null,
+              linear: null,
+              github: null,
+              chatSessionId: null,
+              createdAt: 1,
+              updatedAt: 1
+            }
+          ]
+        })
+        return snap
+      },
+      writeDocuments: activeDriver.writeDocuments
+    }
+    assert.throws(
+      () => applyBotTemplateToProfile(f1RevHost, f1TplA, {}, uncooperativeBotDriver),
+      /revision changed concurrently/i,
+      'stale snapshot must not overwrite externally committed bot'
+    )
+    assert.equal(listLocalBots(f1RevHost, activeDriver)[0]?.folder, 'external-bot', 'externally committed bot must survive')
+
+    const uncooperativeSettingsDriver = {
+      readDocuments(dbPath, domains) {
+        const snap = activeDriver.readDocuments(dbPath, domains)
+        activeDriver.writeDocuments(dbPath, { settings: { theme: 'light', branchPrefix: 'keep-me/' } })
+        return snap
+      },
+      writeDocuments: activeDriver.writeDocuments
+    }
+    assert.throws(
+      () => applySettingsBundleToProfile(f1RevHost, f1SetBundle, {}, uncooperativeSettingsDriver),
+      /revision changed concurrently/i,
+      'stale snapshot must not overwrite externally committed settings'
+    )
+    assert.equal(activeDriver.readDocuments(f1RevHost.dbPath, ['settings']).values.settings.branchPrefix, 'keep-me/')
+
+    // (d) dryRun must NOT acquire maintenance lock
+    let dryLockHeld = false
+    const drySpyDriver = {
+      readDocuments(dbPath, domains) {
+        dryLockHeld = existsSync(join(f1BotHost.userDataPath, '.profile-state-access', 'maintenance'))
+        return activeDriver.readDocuments(dbPath, domains)
+      },
+      writeDocuments: activeDriver.writeDocuments
+    }
+    applyBotTemplateToProfile(f1BotHost, f1TplA, { dryRun: true }, drySpyDriver)
+    assert.equal(dryLockHeld, false, 'dryRun must not acquire maintenance lock')
+    console.log('✓ Test 17 passed: F1 maintenance lock covers read-modify-write & blocks interleaved/stale writes')
+  }
+
+  // 18. Regression (F2): cross-process apply.lock race, corrupt/reused-PID handling, CLI lock ownership & helper abort on ownership loss
+  if (HAS_NODE_SQLITE) {
+    const f2Dir = join(work, 'f2-race')
+    mkdirSync(f2Dir, { recursive: true })
+    const raceLockPath = join(f2Dir, 'apply.lock')
+
+    // (a) True multi-process race: 6 independent Node processes race to acquire apply.lock simultaneously
+    // Winner stays alive holding the lock until the parent reaps it after all 6 report their outcome.
+    const raceScript = `
+      import { acquireApplyLockAtomic } from ${JSON.stringify(join(ROOT_DIR, 'skills', 'orca-migrate', 'scripts', 'orca-store.mjs'))};
+      const lockPath = process.argv[1];
+      const goAt = Number(process.argv[2]);
+      while (Date.now() < goAt) {}
+      try {
+        const res = acquireApplyLockAtomic(lockPath, { source: 'race-worker' });
+        process.stdout.write(JSON.stringify({ ok: true, token: res.token, pid: process.pid }) + '\\n');
+        process.on('SIGTERM', () => process.exit(0));
+        setInterval(() => {}, 1000);
+      } catch (e) {
+        process.stdout.write(JSON.stringify({ ok: false, code: e?.code ?? null, msg: e instanceof Error ? e.message : String(e) }) + '\\n');
+      }
+    `
+    const runRace = async () => {
+      const goAt = Date.now() + 250
+      const children = []
+      const promises = Array.from({ length: 6 }, () =>
+        new Promise((resolveProc) => {
+          const p = spawn(process.execPath, ['--input-type=module', '-e', raceScript, raceLockPath, String(goAt)], {
+            stdio: ['ignore', 'pipe', 'pipe']
+          })
+          children.push(p)
+          let out = ''
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            try {
+              resolveProc(JSON.parse(out.trim().split('\n')[0]))
+            } catch {
+              resolveProc({ ok: false, raw: out })
+            }
+          }
+          p.stdout.on('data', (d) => {
+            out += d.toString()
+            if (out.includes('\n')) {
+              finish()
+            }
+          })
+          p.once('exit', finish)
+        })
+      )
+      const results = await Promise.all(promises)
+      return {
+        results,
+        async cleanup() {
+          await Promise.all(
+            children.map(
+              (p) =>
+                new Promise((resolveKill) => {
+                  if (p.exitCode !== null || p.killed) {
+                    resolveKill()
+                    return
+                  }
+                  p.once('exit', resolveKill)
+                  try {
+                    p.kill('SIGTERM')
+                  } catch {
+                    resolveKill()
+                  }
+                })
+            )
+          )
+        }
+      }
+    }
+
+    // Race from absent lock
+    const raceFresh = await runRace()
+    try {
+      const winnersFresh = raceFresh.results.filter((r) => r.ok)
+      assert.equal(winnersFresh.length, 1, `exactly 1 process must win fresh lock race, got ${winnersFresh.length}`)
+      assert.equal(raceFresh.results.filter((r) => !r.ok && r.code === 'APPLY_LOCK_ACTIVE').length, 5)
+      const lockContent = JSON.parse(readFileSync(raceLockPath, 'utf8'))
+      assert.equal(lockContent.token, winnersFresh[0].token)
+      assert.equal(releaseApplyLockOwned(raceLockPath, { token: winnersFresh[0].token }), true)
+    } finally {
+      await raceFresh.cleanup()
+    }
+
+    // Race from stale dead-PID lock
+    writeFileSync(raceLockPath, JSON.stringify({ pid: 999999999, token: randomUUID() }), 'utf8')
+    const raceStale = await runRace()
+    try {
+      const winnersStale = raceStale.results.filter((r) => r.ok)
+      assert.equal(winnersStale.length, 1, `exactly 1 process must win stale lock reclaim race, got ${winnersStale.length}`)
+      assert.equal(raceStale.results.filter((r) => !r.ok && r.code === 'APPLY_LOCK_ACTIVE').length, 5)
+      assert.equal(releaseApplyLockOwned(raceLockPath, { token: winnersStale[0].token }), true)
+    } finally {
+      await raceStale.cleanup()
+    }
+
+    // (b) Recent empty/corrupt lock file must NOT be treated as stale or deleted
+    const corruptLockPath = join(f2Dir, 'corrupt.lock')
+    writeFileSync(corruptLockPath, '', 'utf8')
+    const corruptCheck = checkActiveApplyLock(corruptLockPath, { cleanStale: true })
+    assert.ok(corruptCheck && corruptCheck.unverifiable === true, 'recent empty/corrupt lock must be treated as active/unverifiable')
+    assert.equal(existsSync(corruptLockPath), true, 'recent corrupt lock must not be deleted')
+    assert.throws(
+      () => acquireApplyLockAtomic(corruptLockPath),
+      (e) => e?.code === 'APPLY_LOCK_ACTIVE',
+      'acquireApplyLockAtomic must not overwrite recent corrupt lock'
+    )
+    rmSync(corruptLockPath, { force: true })
+
+    // (c) Stale PID-reused lock (same bootId, live PID, mismatched linux-start-ticks) IS reclaimed
+    if (process.platform === 'linux') {
+      const reusedLockPath = join(f2Dir, 'reused.lock')
+      writeFileSync(
+        reusedLockPath,
+        JSON.stringify({
+          token: randomUUID(),
+          pid: process.pid,
+          host: hostname(),
+          platform: process.platform,
+          pidNamespace: readCurrentPidNs(),
+          bootId: readCurrentBootId(),
+          processStartIdentity: 'linux-start-ticks:1'
+        }),
+        'utf8'
+      )
+      const reclaimed = acquireApplyLockAtomic(reusedLockPath)
+      assert.ok(reclaimed.token)
+      assert.equal(releaseApplyLockOwned(reusedLockPath, { token: reclaimed.token }), true)
+    }
+
+    // (d) CLI holds apply.lock during --stop-orcad wait, blocking concurrent CLI apply, then releases
+    const f2CliHost = makeFakeHost(join(work, 'f2-cli-host'))
+    const f2CliSyncHome = join(work, 'f2-cli-sync-home')
+    mkdirSync(f2CliSyncHome, { recursive: true })
+    const f2Tpl = join(work, 'f1-tpl-a')
+    const slowOrcad = spawnFakeOrcad(work, { exitDelayMs: 600 })
+    writeFileSync(join(f2CliHost.userDataPath, 'orcad.lock'), JSON.stringify(slowOrcad.lockRecord), 'utf8')
+    try {
+      const cli1 = spawn(
+        process.execPath,
+        [CLI_SCRIPT, 'apply', f2Tpl, '--user-data', f2CliHost.userDataPath, '--stop-orcad', '--json'],
+        { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ORCA_SYNC_HOME: f2CliSyncHome } }
+      )
+      let cli1Stderr = ''
+      cli1.stderr.on('data', (d) => (cli1Stderr += d.toString()))
+      const cliLockFile = join(f2CliSyncHome, 'apply.lock')
+      const waitLockDeadline = Date.now() + 3000
+      while (!existsSync(cliLockFile) && Date.now() < waitLockDeadline) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(existsSync(cliLockFile), true, 'CLI apply must create and hold apply.lock while stopping orcad')
+
+      // Concurrent second CLI invocation must be blocked by CLI #1's apply.lock
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [CLI_SCRIPT, 'apply', f2Tpl, '--folder', 'f1-bot-b', '--name', 'F1 Bot B', '--user-data', f2CliHost.userDataPath],
+            { stdio: 'pipe', env: { ...process.env, ORCA_SYNC_HOME: f2CliSyncHome } }
+          ),
+        /apply\.lock|Another offline apply task is active/i
+      )
+      const cli1Code = await new Promise((r) => cli1.once('exit', r))
+      assert.equal(cli1Code, 0, `first CLI apply should succeed: ${cli1Stderr}`)
+      await slowOrcad.exitPromise
+      assert.equal(existsSync(cliLockFile), false, 'CLI apply must release apply.lock on completion')
+    } finally {
+      if (!slowOrcad.exited) {
+        slowOrcad.proc.kill('SIGTERM')
+        await slowOrcad.exitPromise
+      }
+    }
+
+    // (e) offline-apply loses ownership during initialDelayMs BEFORE stopping Orca -> must NOT signal Orca or write DB
+    const f2OffHost1 = makeFakeHost(join(work, 'f2-off-host-1'))
+    const f2FakeDesktop = spawnFakeOrcaDesktop(work)
+    const f2Lock1 = join(f2Dir, 'off1.lock')
+    const lk1 = acquireApplyLockAtomic(f2Lock1)
+    const f2Plan1 = join(f2Dir, 'off1-plan.json')
+    writeFileSync(
+      f2Plan1,
+      JSON.stringify({
+        orcaPid: f2FakeDesktop.proc.pid,
+        orcaIdentity: f2FakeDesktop.runtimeRecord,
+        platform: process.platform,
+        relaunch: null,
+        initialDelayMs: 250,
+        autoQuit: true,
+        autoRelaunch: false,
+        lockPath: f2Lock1,
+        lockToken: lk1.token,
+        paths: f2OffHost1,
+        templateDir: f2Tpl,
+        vars: {},
+        receiptPath: join(f2Dir, 'off1-receipt.json')
+      }),
+      'utf8'
+    )
+    try {
+      const pRun = runOfflineApply(f2Plan1, { driver: activeDriver, settleMs: 0 })
+      await new Promise((r) => setTimeout(r, 80))
+      // Replace lock with another owner's token while helper is sleeping before stop
+      writeFileSync(f2Lock1, JSON.stringify({ pid: process.pid, token: 'stolen-owner-1' }), 'utf8')
+      await assert.rejects(() => pRun, /Lost apply\.lock ownership before requesting Orca quit/i)
+      assert.equal(f2FakeDesktop.exited, false, 'helper that lost lock ownership must NOT send quit signal to Orca')
+      assert.equal(isPidAlive(f2FakeDesktop.proc.pid), true)
+      assert.equal(listLocalBots(f2OffHost1, activeDriver).length, 0)
+      assert.equal(JSON.parse(readFileSync(f2Lock1, 'utf8')).token, 'stolen-owner-1', 'must not delete replacement owner lock')
+    } finally {
+      if (!f2FakeDesktop.exited) {
+        f2FakeDesktop.proc.kill('SIGTERM')
+        await f2FakeDesktop.exitPromise
+      }
+    }
+
+    // (f) offline-apply loses ownership AFTER Orca exits, right before writing DB -> must NOT write DB
+    const f2OffHost2 = makeFakeHost(join(work, 'f2-off-host-2'))
+    const f2ShortProc = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 250)'], { stdio: 'ignore' })
+    const f2ShortExited = new Promise((r) => f2ShortProc.once('exit', r))
+    const f2Lock2 = join(f2Dir, 'off2.lock')
+    const lk2 = acquireApplyLockAtomic(f2Lock2)
+    const f2Plan2 = join(f2Dir, 'off2-plan.json')
+    writeFileSync(
+      f2Plan2,
+      JSON.stringify({
+        orcaPid: f2ShortProc.pid,
+        platform: process.platform,
+        relaunch: null,
+        initialDelayMs: 0,
+        autoQuit: false,
+        autoRelaunch: false,
+        lockPath: f2Lock2,
+        lockToken: lk2.token,
+        paths: f2OffHost2,
+        templateDir: f2Tpl,
+        vars: {},
+        receiptPath: join(f2Dir, 'off2-receipt.json')
+      }),
+      'utf8'
+    )
+    const pRun2 = runOfflineApply(f2Plan2, { driver: activeDriver, settleMs: 150 })
+    await f2ShortExited
+    writeFileSync(f2Lock2, JSON.stringify({ pid: process.pid, token: 'stolen-owner-2' }), 'utf8')
+    await assert.rejects(() => pRun2, /Lost apply\.lock ownership before writing profile database/i)
+    assert.equal(listLocalBots(f2OffHost2, activeDriver).length, 0, 'helper that lost lock before DB write must NOT write DB')
+    assert.equal(JSON.parse(readFileSync(f2Lock2, 'utf8')).token, 'stolen-owner-2')
+    console.log('✓ Test 18 passed: F2 cross-process apply.lock mutex, CLI lock ownership & helper abort on ownership loss')
+  }
+
+  // 19. Regression (F3): host & orcad identity proof before signaling (Linux)
+  if (HAS_NODE_SQLITE && process.platform === 'linux') {
+    const f3Host = makeFakeHost(join(work, 'f3-host'))
+    const f3SyncHome = join(work, 'f3-sync-home')
+    mkdirSync(f3SyncHome, { recursive: true })
+    const f3Tpl = join(work, 'f1-tpl-a')
+
+    // (a) Stale orca-runtime.json pointing to non-Orca `sleep` must NOT verify or pass signal check
+    const decoySleep = spawn('sleep', ['30'], { stdio: 'ignore' })
+    const decoyExited = new Promise((r) => decoySleep.once('exit', r))
+    try {
+      writeFileSync(
+        join(f3Host.userDataPath, 'orca-runtime.json'),
+        JSON.stringify({ pid: decoySleep.pid, startedAt: new Date().toISOString() }),
+        'utf8'
+      )
+      const target = resolveOrcaHostTarget(f3Host.userDataPath, decoySleep.pid)
+      assert.equal(target.verified, false, 'stale runtime pointing to sleep must not verify')
+      assert.equal(target.pid, null)
+      // Even if caller passes matching observed/recorded cmdline for sleep, verifyProcessIdentityForSignal must reject
+      const sigCheck = verifyProcessIdentityForSignal(decoySleep.pid, {
+        kind: 'desktop',
+        identity: {
+          bootId: readCurrentBootId(),
+          linuxStartTicks: readCurrentStartTicks(decoySleep.pid),
+          cmdline: 'sleep 30'
+        }
+      })
+      assert.equal(sigCheck.ok, false, 'matching cmdline for non-Orca process must NOT bypass Orca argv check')
+    } finally {
+      decoySleep.kill('SIGTERM')
+      await decoyExited
+    }
+
+    // (b) Plain `node -e` process (even under an Orca runtime path!) with valid bootId/ticks must be rejected for both orcad & desktop
+    const plainNode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    const plainExited = new Promise((r) => plainNode.once('exit', r))
+    try {
+      const validId = { bootId: readCurrentBootId(), linuxStartTicks: readCurrentStartTicks(plainNode.pid) }
+      assert.equal(
+        verifyProcessIdentityForSignal(plainNode.pid, { kind: 'orcad', identity: validId }).ok,
+        false,
+        'plain node -e must NOT match orcad argv even when path contains orca'
+      )
+      assert.equal(
+        verifyProcessIdentityForSignal(plainNode.pid, { kind: 'desktop', identity: validId }).ok,
+        false,
+        'plain node -e must NOT match desktop argv'
+      )
+    } finally {
+      plainNode.kill('SIGTERM')
+      await plainExited
+    }
+
+    // (c) Even an orcad-server.js process whose orcad.lock lacks recorded start identity must NOT receive SIGTERM
+    const unrecordedOrcad = spawnFakeOrcad(work)
+    const f3NoIdHost = makeFakeHost(join(work, 'f3-noid-host'))
+    writeFileSync(
+      join(f3NoIdHost.userDataPath, 'orcad.lock'),
+      JSON.stringify({ pid: unrecordedOrcad.proc.pid, role: 'orcad' }),
+      'utf8'
+    )
+    try {
+      const proc = spawn(
+        process.execPath,
+        [CLI_SCRIPT, 'apply', f3Tpl, '--user-data', f3NoIdHost.userDataPath, '--stop-orcad'],
+        { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ORCA_SYNC_HOME: f3SyncHome } }
+      )
+      let stderr = ''
+      proc.stderr.on('data', (d) => (stderr += d.toString()))
+      const code = await new Promise((r) => proc.once('exit', r))
+      assert.notEqual(code, 0, 'CLI --stop-orcad must reject orcad.lock lacking recorded start identity')
+      assert.match(stderr, /lacks recorded start identity|refusing to signal/i)
+      assert.equal(unrecordedOrcad.exited, false, 'orcad without recorded start identity must NOT be killed')
+    } finally {
+      if (!unrecordedOrcad.exited) {
+        unrecordedOrcad.proc.kill('SIGTERM')
+        await unrecordedOrcad.exitPromise
+      }
+    }
+
+    // (d) Verified fake Orca Desktop passes resolveOrcaHostTarget & verifyProcessIdentityForSignal; worker refuses autoRestart when unverified
+    const fakeDesktopA = spawnFakeOrcaDesktop(work)
+    const fakeDesktopB = spawnFakeOrcaDesktop(work)
+    const f3VerifyHost = makeFakeHost(join(work, 'f3-verify-host'))
+    try {
+      writeFileSync(
+        join(f3VerifyHost.userDataPath, 'orca-runtime.json'),
+        JSON.stringify(fakeDesktopA.runtimeRecord),
+        'utf8'
+      )
+      writeFileSync(
+        join(f3VerifyHost.userDataPath, 'orcad.lock'),
+        JSON.stringify({ ...fakeDesktopB.runtimeRecord, role: 'desktop' }),
+        'utf8'
+      )
+      const preferPpid = resolveOrcaHostTarget(f3VerifyHost.userDataPath, fakeDesktopB.proc.pid)
+      assert.equal(preferPpid.verified, true)
+      assert.equal(preferPpid.pid, fakeDesktopB.proc.pid, 'verified candidate matching fallbackPpid must be preferred')
+      assert.equal(preferPpid.ppidMatches, true)
+      assert.equal(verifyProcessIdentityForSignal(preferPpid.pid, { kind: 'desktop', identity: preferPpid.identity }).ok, true)
+
+      // Worker with autoRestart:true and unverified host must reject instead of arming autoQuit
+      const f3UnverifiedHost = makeFakeHost(join(work, 'f3-worker-unverified'))
+      const f3Repo = join(work, 'f3-repo')
+      mkdirSync(join(f3Repo, 'bots', 'f1-bot-a', 'files'), { recursive: true })
+      writeFileSync(join(f3Repo, 'bots', 'f1-bot-a', 'files', 'SOUL.md'), '# A\n', 'utf8')
+      writeFileSync(join(f3Repo, 'bots', 'f1-bot-a', 'template.json'), readFileSync(join(f3Tpl, 'template.json'), 'utf8'), 'utf8')
+      writeFileSync(join(f3UnverifiedHost.userDataPath, 'orca-runtime.json'), JSON.stringify({ pid: process.pid }), 'utf8')
+      const f3WorkerScript = `
+        import activate from ${JSON.stringify(join(ROOT_DIR, 'worker', 'main.mjs'))};
+        const handlers = new Map();
+        await activate({
+          settings: {
+            async get(k) { return k === 'localRepoPath' ? ${JSON.stringify(f3Repo)} : k === 'autoRestartOnApply' ? true : 'main'; },
+            async set() {}
+          },
+          host: { has: () => false, async call() {} },
+          panels: { handle(n, f) { handlers.set(n, f); }, post() {} },
+          commands: { register() {} }
+        });
+        try {
+          await handlers.get('sync.instantiateTemplate')({ slug: 'f1-bot-a', vars: {}, includeMemorySeed: false, restoreAutomations: false, autoRestart: true });
+          console.log(JSON.stringify({ rejected: false }));
+        } catch (e) {
+          console.log(JSON.stringify({ rejected: true, message: e instanceof Error ? e.message : String(e) }));
+        }
+      `
+      const workerCheckOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', f3WorkerScript], {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            ORCA_APP_EXECUTABLE: '/usr/bin/orca-fake-app',
+            ORCA_SYNC_HOME: f3SyncHome,
+            ORCA_USER_DATA_PATH: f3UnverifiedHost.userDataPath
+          }
+        }).trim()
+      )
+      assert.equal(workerCheckOut.rejected, true, 'worker must reject autoRestart when host identity cannot be verified')
+      assert.match(workerCheckOut.message, /主进程身份|拒绝/)
+      assert.equal(existsSync(join(f3SyncHome, 'apply.lock')), false, 'rejected worker call must release apply.lock')
+    } finally {
+      for (const d of [fakeDesktopA, fakeDesktopB]) {
+        if (!d.exited) {
+          d.proc.kill('SIGTERM')
+          await d.exitPromise
+        }
+      }
+    }
+    console.log('✓ Test 19 passed: F3 host & orcad identity proof required before signaling')
+  }
+
+  // 20. Regression (F4): ancestor directory symlink boundaries for botsRoot, templateDir, export & settings
+  {
+    const f4Tpl = join(work, 'f4-tpl')
+    mkdirSync(join(f4Tpl, 'files'), { recursive: true })
+    writeFileSync(join(f4Tpl, 'files', 'SOUL.md'), '# F4\n', 'utf8')
+    writeFileSync(
+      join(f4Tpl, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'f4-bot',
+        description: 'F4 test',
+        bot: { name: 'F4 Bot', defaultFolder: 'f4-bot', agent: 'claude', avatar: null },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+
+    // (a) Symlinked botsRoot -> outside dir must be rejected even when target bot dir doesn't exist yet
+    const f4Host1 = makeFakeHost(join(work, 'f4-host-1'))
+    const f4Outside1 = join(work, 'f4-outside-1')
+    mkdirSync(f4Outside1, { recursive: true })
+    rmSync(f4Host1.botsRoot, { recursive: true, force: true })
+    symlinkSync(f4Outside1, f4Host1.botsRoot)
+    assert.throws(
+      () => applyBotTemplateToProfile(f4Host1, f4Tpl, {}, activeDriver),
+      /symlink/i,
+      'symlinked botsRoot must be rejected'
+    )
+    assert.equal(existsSync(join(f4Outside1, 'f4-bot')), false, 'nothing must be created outside via symlinked botsRoot')
+
+    // (b) Symlinked ancestor above botsRoot
+    const f4Host2 = makeFakeHost(join(work, 'f4-host-2'))
+    const f4Outside2 = join(work, 'f4-outside-2')
+    mkdirSync(join(f4Outside2, 'bots'), { recursive: true })
+    const f4AncestorLink = join(work, 'f4-ancestor-link')
+    symlinkSync(f4Outside2, f4AncestorLink)
+    assert.throws(
+      () => applyBotTemplateToProfile({ ...f4Host2, botsRoot: join(f4AncestorLink, 'bots') }, f4Tpl, {}, activeDriver),
+      /symlink/i,
+      'symlink ancestor of botsRoot must be rejected'
+    )
+    assert.equal(existsSync(join(f4Outside2, 'bots', 'f4-bot')), false)
+
+    // (c) Symlinked ancestor of templateDir
+    const f4RealParent = join(work, 'f4-real-tpl-parent')
+    const f4NestedTpl = join(f4RealParent, 'nested-tpl')
+    mkdirSync(join(f4NestedTpl, 'files'), { recursive: true })
+    writeFileSync(join(f4NestedTpl, 'files', 'SOUL.md'), '# Nested\n', 'utf8')
+    writeFileSync(join(f4NestedTpl, 'template.json'), readFileSync(join(f4Tpl, 'template.json'), 'utf8'), 'utf8')
+    const f4LinkParent = join(work, 'f4-link-tpl-parent')
+    symlinkSync(f4RealParent, f4LinkParent)
+    const vAncestor = validateBotTemplate(join(f4LinkParent, 'nested-tpl'))
+    assert.equal(vAncestor.ok, false, 'template reached through symlink ancestor must fail validateBotTemplate')
+    assert.ok(vAncestor.errors.some((e) => /symlink/i.test(e)))
+    assert.throws(
+      () => applyBotTemplateToProfile(f4Host2, join(f4LinkParent, 'nested-tpl'), {}, activeDriver),
+      /symlink/i
+    )
+
+    // (d) Symlinked ancestor of settings bundle
+    const f4SettingsReal = join(work, 'f4-settings-real')
+    mkdirSync(f4SettingsReal, { recursive: true })
+    writeFileSync(
+      join(f4SettingsReal, 'orca-settings.json'),
+      JSON.stringify({ formatVersion: 1, experimental: true, settings: { theme: 'dark' } }),
+      'utf8'
+    )
+    const f4SettingsLink = join(work, 'f4-settings-link')
+    symlinkSync(f4SettingsReal, f4SettingsLink)
+    const vSetAncestor = validateSettingsBundle(join(f4SettingsLink, 'orca-settings.json'))
+    assert.equal(vSetAncestor.ok, false, 'settings file reached through symlink ancestor must fail validation')
+    assert.ok(vSetAncestor.errors.some((e) => /symlink/i.test(e)))
+
+    // (e) exportBotTemplate rejects symlinked botsRoot or symlinked output ancestor
+    const f4ExportHost = makeFakeHost(join(work, 'f4-export-host'), {
+      bots: [
+        {
+          id: 'f4-exp-1',
+          name: 'F4 Exp',
+          hostId: 'local',
+          folder: 'f4-exp',
+          folderWorkspaceId: 'fw-f4-1',
+          agent: 'claude',
+          avatar: null
+        }
+      ]
+    })
+    const f4ExpOutside = join(work, 'f4-exp-outside')
+    mkdirSync(join(f4ExpOutside, 'f4-exp'), { recursive: true })
+    writeFileSync(join(f4ExpOutside, 'f4-exp', 'SOUL.md'), '# Outside\n', 'utf8')
+    rmSync(f4ExportHost.botsRoot, { recursive: true, force: true })
+    symlinkSync(f4ExpOutside, f4ExportHost.botsRoot)
+    assert.throws(
+      () => exportBotTemplate(f4ExportHost, 'f4-exp', join(work, 'f4-exp-out'), {}, activeDriver),
+      /symlink/i,
+      'exportBotTemplate must reject symlinked botsRoot'
+    )
+    console.log('✓ Test 20 passed: F4 ancestor directory symlink boundaries enforced across apply, validate & export')
+  }
+
+  // 21. Regression (F5): rollback preserves symlinks & empty directories; restore failure preserves temp backup & reports path
+  {
+    const f5Host = makeFakeHost(join(work, 'f5-host'))
+    const f5Tpl = join(work, 'f5-tpl')
+    mkdirSync(join(f5Tpl, 'files'), { recursive: true })
+    writeFileSync(join(f5Tpl, 'files', 'SOUL.md'), '# Updated Soul\n', 'utf8')
+    writeFileSync(
+      join(f5Tpl, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'f5-bot',
+        description: 'F5 test',
+        bot: { name: 'F5 Bot', defaultFolder: 'f5-bot', agent: 'claude', avatar: null },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+
+    applyBotTemplateToProfile(f5Host, f5Tpl, {}, activeDriver)
+    const botDir = join(f5Host.botsRoot, 'f5-bot')
+    writeFileSync(join(botDir, 'SOUL.md'), '# Original Soul\n', 'utf8')
+    mkdirSync(join(botDir, 'empty-dir', 'nested-empty'), { recursive: true })
+    mkdirSync(join(botDir, 'notes'), { recursive: true })
+    symlinkSync('./SOUL.md', join(botDir, 'soul-link'))
+    symlinkSync('./does-not-exist.md', join(botDir, 'notes', 'dangling-link'))
+    const helperSh = join(botDir, 'helper.sh')
+    writeFileSync(helperSh, '#!/bin/sh\necho ok\n', 'utf8')
+    if (process.platform !== 'win32') {
+      chmodSync(helperSh, 0o755)
+    }
+
+    // (a) DB write failure triggers rollback: empty dirs, symlinks (including dangling), and file modes must survive
+    const failWriteDriver = {
+      readDocuments: activeDriver.readDocuments,
+      writeDocuments() {
+        throw new Error('Simulated DB write error')
+      }
+    }
+    assert.throws(
+      () => applyBotTemplateToProfile(f5Host, f5Tpl, { allowUpdate: true }, failWriteDriver),
+      /Simulated DB write error/
+    )
+    assert.equal(readFileSync(join(botDir, 'SOUL.md'), 'utf8'), '# Original Soul\n')
+    assert.equal(existsSync(join(botDir, 'empty-dir', 'nested-empty')), true, 'rollback must preserve nested empty dir')
+    assert.equal(lstatSync(join(botDir, 'soul-link')).isSymbolicLink(), true, 'rollback must preserve symlink')
+    assert.equal(readlinkSync(join(botDir, 'soul-link')), './SOUL.md')
+    assert.equal(lstatSync(join(botDir, 'notes', 'dangling-link')).isSymbolicLink(), true, 'rollback must preserve dangling symlink')
+    assert.equal(readlinkSync(join(botDir, 'notes', 'dangling-link')), './does-not-exist.md')
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(helperSh).mode & 0o111, 0o111, 'rollback must preserve executable bits')
+    }
+
+    // (b) Restore failure must keep temporary rollback backup and expose its path in the thrown error
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const restoreFailDriver = {
+        readDocuments: activeDriver.readDocuments,
+        writeDocuments() {
+          chmodSync(f5Host.botsRoot, 0o555)
+          throw new Error('Simulated DB write error before restore failure')
+        }
+      }
+      let backupDirToClean = null
+      try {
+        let caught = null
+        try {
+          applyBotTemplateToProfile(f5Host, f5Tpl, { allowUpdate: true }, restoreFailDriver)
+        } catch (err) {
+          caught = err
+        }
+        assert.ok(caught, 'expected applyBotTemplateToProfile to throw')
+        assert.match(caught.message, /Simulated DB write error before restore failure/)
+        assert.match(caught.message, /rollback failed/i)
+        assert.ok(caught.rollbackBackupPath, 'error must expose rollbackBackupPath when restore fails')
+        assert.ok(caught.message.includes(caught.rollbackBackupPath), 'error message must tell user where backup was preserved')
+        assert.equal(existsSync(caught.rollbackBackupPath), true, 'temp rollback backup must NOT be deleted on restore failure')
+        assert.equal(readFileSync(join(caught.rollbackBackupPath, 'SOUL.md'), 'utf8'), '# Original Soul\n')
+        assert.equal(existsSync(join(caught.rollbackBackupPath, 'empty-dir', 'nested-empty')), true)
+        assert.equal(lstatSync(join(caught.rollbackBackupPath, 'soul-link')).isSymbolicLink(), true)
+        backupDirToClean = dirname(caught.rollbackBackupPath)
+      } finally {
+        chmodSync(f5Host.botsRoot, 0o755)
+        if (backupDirToClean) {
+          rmSync(backupDirToClean, { recursive: true, force: true })
+        }
+      }
+    }
+    console.log('✓ Test 21 passed: F5 rollback preserves symlinks/empty dirs & retains temp backup on restore failure')
+  }
+
+  // 22. Regression (F6): JSON secret scan detects numeric & non-empty sensitive fields without regressing benign text
+  {
+    assert.ok(findSecretsInJson({ pin: 123456 }), 'numeric pin must be detected')
+    assert.ok(findSecretsInJson({ passcode: 0 }), 'numeric 0 passcode must be detected')
+    assert.ok(findSecretsInJson({ nested: { secret: 99999 } }), 'nested numeric secret must be detected')
+    assert.ok(findSecretsInJson({ tokens: [123456] }), 'non-empty array under sensitive key must be detected')
+    assert.ok(findSecretsInJson({ credentials: { code: 42 } }), 'non-empty object under sensitive key must be detected')
+    assert.equal(findSecretsInJson({ pin: null, apiKey: '', tokens: [], credentials: {} }), null, 'empty sensitive placeholders remain allowed')
+    assert.equal(findSecretsInJson({ description: 'Helps audit API tokens safely', count: 42 }), null, 'benign text and non-sensitive numbers remain allowed')
+
+    const f6Tpl = join(work, 'f6-num-pin-tpl')
+    mkdirSync(join(f6Tpl, 'files'), { recursive: true })
+    writeFileSync(join(f6Tpl, 'files', 'SOUL.md'), '# Pin\n', 'utf8')
+    writeFileSync(
+      join(f6Tpl, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'f6-pin',
+        description: 'Numeric pin test',
+        bot: {
+          name: 'F6 Pin',
+          defaultFolder: 'f6-pin',
+          agent: 'claude',
+          avatar: null,
+          launch: { options: { pin: 123456 } }
+        },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+    assert.equal(validateBotTemplate(f6Tpl).ok, false, 'template.json with numeric pin must fail validation')
+
+    const f6SetHost = makeFakeHost(join(work, 'f6-set-host'), {
+      settings: { commitMessageAi: { pin: 123456, enabled: true }, theme: 'dark' }
+    })
+    const f6Out = join(work, 'f6-settings.json')
+    const f6Exp = exportSettingsBundle(f6SetHost, f6Out, {}, activeDriver)
+    assert.ok(f6Exp.skippedKeys.some((s) => s.key === 'commitMessageAi'), 'exportSettingsBundle must skip setting with numeric pin')
+
+    const f6BadSet = join(work, 'f6-bad-settings.json')
+    writeFileSync(
+      f6BadSet,
+      JSON.stringify({ formatVersion: 1, experimental: true, settings: { commitMessageAi: { passcode: 4321 } } }),
+      'utf8'
+    )
+    assert.equal(validateSettingsBundle(f6BadSet).ok, false, 'validateSettingsBundle must reject numeric passcode')
+    console.log('✓ Test 22 passed: F6 JSON leaf secret scan blocks numeric & non-empty sensitive fields')
+  }
+
+  // 23. Regression (F7): Bot required fields (avatar type & complete boolean notifications) match Orca BotSchema
+  {
+    const writeF7Tpl = (slug, botOverrides) => {
+      const dir = join(work, `f7-${slug}`)
+      mkdirSync(join(dir, 'files'), { recursive: true })
+      writeFileSync(join(dir, 'files', 'SOUL.md'), '# F7\n', 'utf8')
+      writeFileSync(
+        join(dir, 'template.json'),
+        JSON.stringify({
+          formatVersion: 3,
+          slug,
+          description: 'F7 schema test',
+          bot: { name: `Bot ${slug}`, defaultFolder: slug, agent: 'claude', avatar: null, ...botOverrides },
+          variables: [],
+          requirements: { agents: ['claude'], clis: [], notes: [] },
+          tools: [],
+          schedules: [],
+          hasAvatarFile: false,
+          hasMemorySeed: false
+        }),
+        'utf8'
+      )
+      return dir
+    }
+
+    for (const badAvatar of [12345, true, {}, []]) {
+      const dir = writeF7Tpl(`bad-avatar-${typeof badAvatar}-${Array.isArray(badAvatar) ? 'arr' : 'v'}`, { avatar: badAvatar })
+      const v = validateBotTemplate(dir)
+      assert.equal(v.ok, false, `non-string/non-null avatar (${JSON.stringify(badAvatar)}) must fail validation`)
+      assert.ok(v.errors.some((e) => /avatar/i.test(e)))
+    }
+
+    const badNotifs = [
+      null,
+      {},
+      [],
+      { needsPermission: true },
+      { needsPermission: true, taskComplete: true },
+      { needsPermission: 'yes', taskComplete: true, couldNotFinish: true }
+    ]
+    for (let i = 0; i < badNotifs.length; i += 1) {
+      const dir = writeF7Tpl(`bad-notif-${i}`, { notifications: badNotifs[i] })
+      const v = validateBotTemplate(dir)
+      assert.equal(v.ok, false, `invalid notifications (${JSON.stringify(badNotifs[i])}) must fail validation`)
+      assert.ok(v.errors.some((e) => /notifications/i.test(e)))
+    }
+
+    const goodDir = writeF7Tpl('valid-schema', {
+      avatar: 'mascot:N1',
+      notifications: { needsPermission: false, taskComplete: true, couldNotFinish: true }
+    })
+    assert.equal(validateBotTemplate(goodDir).ok, true)
+    const f7Host = makeFakeHost(join(work, 'f7-host'))
+    applyBotTemplateToProfile(f7Host, goodDir, {}, activeDriver)
+    const saved = activeDriver.readDocuments(f7Host.dbPath, ['bots']).values.bots[0]
+    assert.equal(typeof saved.avatar, 'string')
+    assert.equal(typeof saved.notifications.needsPermission, 'boolean')
+    assert.equal(typeof saved.notifications.taskComplete, 'boolean')
+    assert.equal(typeof saved.notifications.couldNotFinish, 'boolean')
+    assert.equal(saved.notifications.needsPermission, false)
+    console.log('✓ Test 23 passed: F7 Bot required avatar & notifications schema validation')
+  }
+
+  // 24. Regression (F8): avatar PNG square 512-2000 px contract (Orca Pge) & upload:<sha256_16> tag normalization
+  {
+    assert.equal(validatePngAvatarBuffer(makeTestPng(512, 600)).ok, false, 'non-square 512x600 PNG must fail')
+    assert.equal(validatePngAvatarBuffer(makeTestPng(1024, 512)).ok, false, 'non-square 1024x512 PNG must fail')
+    assert.equal(validatePngAvatarBuffer(makeTestPng(511, 511)).ok, false, '511x511 PNG below 512px min must fail')
+    assert.equal(validatePngAvatarBuffer(makeTestPng(2001, 2001)).ok, false, '2001x2001 PNG above 2000px max must fail')
+    assert.equal(validatePngAvatarBuffer(makeTestPng(512, 512)).ok, true, '512x512 square PNG must pass')
+    assert.equal(validatePngAvatarBuffer(makeTestPng(2000, 2000)).ok, true, '2000x2000 square PNG must pass')
+
+    // Export skips invalid-dimension avatar.png
+    const f8SrcHost = makeFakeHost(join(work, 'f8-src'), {
+      bots: [
+        {
+          id: 'f8-src-1',
+          name: 'F8 Src',
+          hostId: 'local',
+          folder: 'f8-src-bot',
+          folderWorkspaceId: 'fw-f8-1',
+          agent: 'claude',
+          avatar: null
+        }
+      ]
+    })
+    mkdirSync(join(f8SrcHost.botsRoot, 'f8-src-bot'), { recursive: true })
+    writeFileSync(join(f8SrcHost.botsRoot, 'f8-src-bot', 'SOUL.md'), '# F8\n', 'utf8')
+    writeFileSync(join(f8SrcHost.botsRoot, 'f8-src-bot', 'avatar.png'), makeTestPng(256, 256))
+    const f8Exp = exportBotTemplate(f8SrcHost, 'f8-src-bot', join(work, 'f8-exp-out'), {}, activeDriver)
+    assert.equal(f8Exp.hasAvatarFile, false, 'export must skip avatar.png outside 512-2000px square rule')
+    assert.ok(f8Exp.skippedFiles.some((s) => s.file === 'avatar.png'))
+
+    // Stale upload:<hash> tag in template.json must be normalized to actual avatar.png sha256 on create AND update
+    const f8DstHost = makeFakeHost(join(work, 'f8-dst'))
+    const png1 = makeTestPng(512, 512)
+    const tag1 = `upload:${createHash('sha256').update(png1).digest('hex').slice(0, 16)}`
+    const f8Tpl = join(work, 'f8-tpl')
+    mkdirSync(join(f8Tpl, 'files'), { recursive: true })
+    writeFileSync(join(f8Tpl, 'files', 'SOUL.md'), '# F8\n', 'utf8')
+    writeFileSync(join(f8Tpl, 'avatar.png'), png1)
+    writeFileSync(
+      join(f8Tpl, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'f8-bot',
+        description: 'F8 avatar tag test',
+        bot: { name: 'F8 Bot', defaultFolder: 'f8-bot', agent: 'claude', avatar: 'upload:deadbeef00000000' },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: true,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+    assert.equal(validateBotTemplate(f8Tpl).ok, true)
+    applyBotTemplateToProfile(f8DstHost, f8Tpl, {}, activeDriver)
+    const createdBot = activeDriver.readDocuments(f8DstHost.dbPath, ['bots']).values.bots[0]
+    assert.equal(createdBot.avatar, tag1, 'create must normalize stale upload: tag to actual avatar.png sha256')
+    assert.equal(JSON.parse(readFileSync(join(f8DstHost.botsRoot, 'f8-bot', 'bot.json'), 'utf8')).avatar, tag1)
+
+    // Replace avatar.png with 2000x2000 square PNG and update -> tag must update to new digest
+    const png2 = makeTestPng(2000, 2000)
+    const tag2 = `upload:${createHash('sha256').update(png2).digest('hex').slice(0, 16)}`
+    assert.notEqual(tag2, tag1)
+    writeFileSync(join(f8Tpl, 'avatar.png'), png2)
+    applyBotTemplateToProfile(f8DstHost, f8Tpl, { allowUpdate: true }, activeDriver)
+    const updatedBot = activeDriver.readDocuments(f8DstHost.dbPath, ['bots']).values.bots[0]
+    assert.equal(updatedBot.avatar, tag2, 'update must normalize stale upload: tag to updated avatar.png sha256')
+    assert.equal(JSON.parse(readFileSync(join(f8DstHost.botsRoot, 'f8-bot', 'bot.json'), 'utf8')).avatar, tag2)
+    console.log('✓ Test 24 passed: F8 avatar square 512-2000px rules & upload:<sha256_16> normalization')
+  }
+
+  // 25. Regression (F9): panel orphaned disk folder detection/overwrite & --update docs sync
+  if (HAS_NODE_SQLITE) {
+    assert.deepEqual(resolveTargetFolderState('orphan-bot', 'default-bot', [], ['orphan-bot']), {
+      effectiveFolder: 'orphan-bot',
+      existsLocally: true
+    })
+    assert.deepEqual(resolveTargetFolderState('', 'orphan-bot', [], ['orphan-bot']), {
+      effectiveFolder: 'orphan-bot',
+      existsLocally: true
+    })
+
+    const panelSrc = readFileSync(join(ROOT_DIR, 'src', 'panel.tsx'), 'utf8')
+    assert.ok(panelSrc.includes('data.existingBotFolders'), 'panel.tsx must pass data.existingBotFolders to resolveTargetFolderState')
+
+    const f9Home = join(work, 'f9-home')
+    const f9SyncHome = join(f9Home, '.orca-profile-sync')
+    const f9Repo = join(f9Home, 'tpl-repo')
+    const f9Host = makeFakeHost(join(work, 'f9-host'))
+    mkdirSync(join(f9Host.botsRoot, 'orphan-bot'), { recursive: true })
+    writeFileSync(join(f9Host.botsRoot, 'orphan-bot', 'SOUL.md'), '# Orphan\n', 'utf8')
+    mkdirSync(join(f9Repo, 'bots', 'orphan-bot', 'files'), { recursive: true })
+    writeFileSync(join(f9Repo, 'bots', 'orphan-bot', 'files', 'SOUL.md'), '# Replaced\n', 'utf8')
+    writeFileSync(
+      join(f9Repo, 'bots', 'orphan-bot', 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'orphan-bot',
+        description: 'Orphan disk overwrite test',
+        bot: { name: 'Orphan Bot', defaultFolder: 'orphan-bot', agent: 'claude', avatar: null },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+
+    const f9WorkerScript = `
+      import activate from ${JSON.stringify(join(ROOT_DIR, 'worker', 'main.mjs'))};
+      const handlers = new Map();
+      await activate({
+        settings: {
+          async get(k) { return k === 'localRepoPath' ? ${JSON.stringify(f9Repo)} : k === 'autoRestartOnApply' ? false : 'main'; },
+          async set() {}
+        },
+        host: { has: () => false, async call() {} },
+        panels: { handle(n, f) { handlers.set(n, f); }, post() {} },
+        commands: { register() {} }
+      });
+      const ov = await handlers.get('sync.overview')({});
+      let refusedNoUpdate = false;
+      try {
+        await handlers.get('sync.instantiateTemplate')({
+          slug: 'orphan-bot', vars: {}, targetFolder: 'orphan-bot', allowUpdate: false,
+          includeMemorySeed: false, restoreAutomations: false, autoRestart: false
+        });
+      } catch {
+        refusedNoUpdate = true;
+      }
+      const allowedRes = await handlers.get('sync.instantiateTemplate')({
+        slug: 'orphan-bot', vars: {}, targetFolder: 'orphan-bot', allowUpdate: true,
+        includeMemorySeed: false, restoreAutomations: false, autoRestart: false
+      });
+      console.log(JSON.stringify({
+        existingBotFolders: ov.existingBotFolders,
+        localBotsCount: ov.localBots.length,
+        tplExistsLocally: ov.templates[0]?.existsLocally ?? false,
+        refusedNoUpdate,
+        armedWithAllowUpdate: Boolean(allowedRes?.armed)
+      }));
+    `
+    const f9Out = JSON.parse(
+      execFileSync(process.execPath, ['--input-type=module', '-e', f9WorkerScript], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: f9Home,
+          ORCA_SYNC_HOME: f9SyncHome,
+          ORCA_USER_DATA_PATH: f9Host.userDataPath
+        }
+      }).trim()
+    )
+    // Wait for detached helper spawned by armedWithAllowUpdate to finish overwriting orphan-bot end-to-end
+    const f9Lock = join(f9SyncHome, 'apply.lock')
+    const f9Receipt = join(f9SyncHome, 'last-apply-result.json')
+    const f9Deadline = Date.now() + 5000
+    while ((existsSync(f9Lock) || !existsSync(f9Receipt)) && Date.now() < f9Deadline) {
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    if (existsSync(f9Lock)) {
+      try {
+        const lk = JSON.parse(readFileSync(f9Lock, 'utf8'))
+        if (lk?.pid && lk.pid !== process.pid && isPidAlive(lk.pid)) {
+          process.kill(lk.pid, 'SIGTERM')
+        }
+      } catch {}
+    }
+    assert.equal(f9Out.localBotsCount, 0)
+    assert.ok(f9Out.existingBotFolders.includes('orphan-bot'), 'SyncOverview.existingBotFolders must include orphaned disk folder')
+    assert.equal(f9Out.tplExistsLocally, true)
+    assert.equal(f9Out.refusedNoUpdate, true, 'worker must refuse overwriting orphan disk folder without allowUpdate')
+    assert.equal(f9Out.armedWithAllowUpdate, true, 'worker must allow overwriting orphan disk folder with allowUpdate: true')
+    assert.equal(JSON.parse(readFileSync(f9Receipt, 'utf8')).status, 'success', 'offline-apply should succeed overwriting orphan disk folder')
+    assert.equal(readFileSync(join(f9Host.botsRoot, 'orphan-bot', 'SOUL.md'), 'utf8'), '# Replaced\n')
+    assert.equal(listLocalBots(f9Host, activeDriver)[0]?.folder, 'orphan-bot')
+
+    // Docs must mention --update consistently
+    for (const relDoc of ['skills/orca-migrate/SKILL.md', 'README.md', 'skills/orca-migrate/references/template-spec.md']) {
+      const content = readFileSync(join(ROOT_DIR, relDoc), 'utf8')
+      assert.ok(content.includes('--update'), `${relDoc} must document --update`)
+    }
+    console.log('✓ Test 25 passed: F9 panel orphaned disk folder overwrite & --update documentation sync')
   }
 
   console.log('\nALL TESTS PASSED')

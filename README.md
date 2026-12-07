@@ -78,7 +78,7 @@ orca plugin dev load . --approve <fingerprint>
 ```
 
 Open the **Bot Templates** sidebar panel in Orca:
-- **模板库**: Pull your private template repo, scan templates, fill declared template variables, optionally override folder/name (multi-instance) or enable `memory-seed`, and click **从模板创建 Bot**.
+- **模板库**: Pull your private template repo, scan templates, fill declared template variables, optionally override folder/name (multi-instance) or enable `memory-seed`, confirm overwrite if the target folder already exists, and click **从模板创建 Bot**.
 - **存为模板**: Pick a local Bot, export a pure template skeleton (or include `memory-seed`), review any secret or hardcoded-path warnings, and run the generated `git` commands.
 - **仓库**: Configure your private Git repository URL, branch, and local directory (`~/` supported).
 
@@ -106,10 +106,11 @@ Install the self-contained skill (`skills/orca-migrate/`) into your agent's skil
   ~/.orca-profile-sync/repo/bots/my-bot \
   --vars /tmp/vars.json --dry-run --json
 
-# 6. Offline apply (on remote SSH hosts: disconnect Desktop SSH first, then pass --stop-orcad)
+# 6. Offline apply (on remote SSH hosts: disconnect Desktop SSH first, then pass --stop-orcad;
+#    pass --update only when intentionally overwriting an existing Bot folder in DB or on disk)
 ./skills/orca-migrate/scripts/orca-bot-sync apply \
   ~/.orca-profile-sync/repo/bots/my-bot \
-  --vars /tmp/vars.json --stop-orcad --json
+  --vars /tmp/vars.json [--update] --stop-orcad --json
 ```
 
 > On remote Linux servers where system `node` is older than 22.5 (or absent), `orca-bot-sync` automatically locates and executes Orca's bundled Node 24 runtime (`~/.orca-remote/runtimes/node-*/bin/node`). On Windows, run `node skills/orca-migrate/scripts/cli.mjs ...`.

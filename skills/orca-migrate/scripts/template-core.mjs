@@ -8,13 +8,16 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, posix, relative, resolve, sep } from 'node:path'
+import { basename, dirname, join, parse, posix, relative, resolve, sep } from 'node:path'
 import {
   acquireProfileStateMaintenanceLock,
   backupProfileDatabase,
@@ -66,6 +69,13 @@ const VALID_PERMISSION_MODES = new Set(['ask', 'accept-edits', 'auto', 'full-acc
 const MAX_BOT_NAME_LENGTH = 64
 const CONTROL_CHAR_REGEX = /\p{Cc}/u
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+const MIN_AVATAR_PNG_PX = 512
+const MAX_AVATAR_PNG_PX = 2000
+const DEFAULT_BOT_NOTIFICATIONS = Object.freeze({
+  needsPermission: true,
+  taskComplete: true,
+  couldNotFinish: true
+})
 
 // Matches Orca's src/shared/bots/bot-older-build-support.ts: legacy 7 stay in `bots`, others in `botsNewerAgents`.
 const BOT_AGENTS_LEGACY_DOMAIN = new Set([
@@ -176,7 +186,18 @@ export function validateBotName(name) {
   return null
 }
 
-/** Validates avatar.png byte size (<= 2 MB) and PNG signature + IHDR dimensions. */
+function isValidBotNotifications(notifications) {
+  return Boolean(
+    notifications &&
+      typeof notifications === 'object' &&
+      !Array.isArray(notifications) &&
+      typeof notifications.needsPermission === 'boolean' &&
+      typeof notifications.taskComplete === 'boolean' &&
+      typeof notifications.couldNotFinish === 'boolean'
+  )
+}
+
+/** Validates avatar.png byte size (<= 2 MB) and PNG IHDR dimensions matching Orca's Pge() contract (square 512-2000 px). */
 export function validatePngAvatarBuffer(buf) {
   if (!Buffer.isBuffer(buf) && !(buf instanceof Uint8Array)) {
     return { ok: false, reason: 'Avatar must be binary bytes' }
@@ -204,14 +225,46 @@ export function validatePngAvatarBuffer(buf) {
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
     return { ok: false, reason: 'avatar.png has invalid PNG dimensions' }
   }
+  if (width !== height) {
+    return { ok: false, reason: `avatar.png must be square (got ${width}x${height})` }
+  }
+  if (width < MIN_AVATAR_PNG_PX || width > MAX_AVATAR_PNG_PX) {
+    return {
+      ok: false,
+      reason: `avatar.png dimensions must be between ${MIN_AVATAR_PNG_PX}x${MIN_AVATAR_PNG_PX} and ${MAX_AVATAR_PNG_PX}x${MAX_AVATAR_PNG_PX} (got ${width}x${height})`
+    }
+  }
   return { ok: true, width, height }
 }
 
-export function assertValidTargetBotHome(targetHome) {
-  const st = lstatOrNull(targetHome)
-  if (st?.isSymbolicLink()) {
-    throw new Error(`Target bot directory must not be a symlink: ${targetHome}`)
+/** Ensures neither `targetPath` nor any existing ancestor directory traverses a symlink. */
+export function assertNoSymlinkAncestors(targetPath, label = 'Path') {
+  const abs = resolve(targetPath)
+  const { root } = parse(abs)
+  const parts = abs.slice(root.length).split(/[\\/]+/).filter(Boolean)
+  let cursor = root
+  for (let i = 0; i < parts.length; i += 1) {
+    cursor = join(cursor, parts[i])
+    // macOS APFS defines /tmp, /var, and /etc as top-level system symlinks to /private/*.
+    if (process.platform === 'darwin' && i === 0 && (parts[0] === 'tmp' || parts[0] === 'var' || parts[0] === 'etc')) {
+      continue
+    }
+    const st = lstatOrNull(cursor)
+    if (!st) {
+      break
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`${label} must not traverse a symlink: ${cursor}`)
+    }
+    if (i < parts.length - 1 && !st.isDirectory()) {
+      throw new Error(`${label} ancestor is not a directory: ${cursor}`)
+    }
   }
+}
+
+export function assertValidTargetBotHome(targetHome) {
+  assertNoSymlinkAncestors(targetHome, 'Target bot directory')
+  const st = lstatOrNull(targetHome)
   if (st && !st.isDirectory()) {
     throw new Error(`Target bot path exists and is not a directory: ${targetHome}`)
   }
@@ -256,7 +309,31 @@ export function findSecretsInText(text) {
   return null
 }
 
-/** Recursively scans JSON string leaves and object keys without single-line JSON.stringify cross-field false positives. */
+function isSensitiveKeyName(key) {
+  const normalizedKey = key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ')
+  return SECRET_LINE_PATTERN.test(`${normalizedKey}: x`)
+}
+
+function isNonEmptySecretValue(value) {
+  if (typeof value === 'string') {
+    return value.trim().length > 0
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value)
+  }
+  if (typeof value === 'bigint') {
+    return true
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0
+  }
+  if (value && typeof value === 'object') {
+    return Object.keys(value).length > 0
+  }
+  return false
+}
+
+/** Recursively scans JSON leaves and object keys (including numeric/non-empty sensitive keys) without cross-field JSON.stringify false positives. */
 export function findSecretsInJson(value) {
   if (typeof value === 'string') {
     return findSecretsInText(value)
@@ -281,17 +358,14 @@ export function findSecretsInJson(value) {
         if (valHit) {
           return valHit
         }
-        if (entryValue.trim()) {
-          const normalizedKey = key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ')
-          if (SECRET_LINE_PATTERN.test(`${normalizedKey}: x`)) {
-            return `Secret assignment in key "${key}"`
-          }
-        }
-      } else {
+      } else if (entryValue && typeof entryValue === 'object') {
         const nestedHit = findSecretsInJson(entryValue)
         if (nestedHit) {
           return nestedHit
         }
+      }
+      if (isSensitiveKeyName(key) && isNonEmptySecretValue(entryValue)) {
+        return `Secret assignment in key "${key}"`
       }
     }
   }
@@ -370,11 +444,9 @@ export function sanitizeBotForExport(bot) {
     ...(bot.avatarOutfit !== undefined ? { avatarOutfit: bot.avatarOutfit } : {}),
     ...(bot.launch !== undefined ? { launch: bot.launch } : {}),
     ...(bot.permissionMode !== undefined ? { permissionMode: bot.permissionMode } : {}),
-    notifications: bot.notifications ?? {
-      needsPermission: true,
-      taskComplete: true,
-      couldNotFinish: true
-    },
+    notifications: isValidBotNotifications(bot.notifications)
+      ? bot.notifications
+      : { ...DEFAULT_BOT_NOTIFICATIONS },
     ...(bot.sidebarOrder !== undefined ? { sidebarOrder: bot.sidebarOrder } : {})
   }
 }
@@ -686,9 +758,8 @@ export function exportBotTemplate(paths, botFolder, templateDir, options = {}, d
   }
 
   const sourceDir = join(paths.botsRoot, bot.folder)
-  if (lstatOrNull(sourceDir)?.isSymbolicLink()) {
-    throw new Error(`Source bot directory must not be a symlink: ${sourceDir}`)
-  }
+  assertNoSymlinkAncestors(sourceDir, 'Source bot directory')
+  assertNoSymlinkAncestors(templateDir, 'Template output directory')
   const allAutomations = Array.isArray(snap.values.automations) ? snap.values.automations : []
   const schedules = allAutomations
     .filter((a) => a?.bot?.botId === bot.id)
@@ -807,6 +878,18 @@ export function validateBotTemplate(templateDir, options = {}) {
   const warnings = []
   const hardcodedPaths = []
 
+  try {
+    assertNoSymlinkAncestors(templateDir, 'Template directory')
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [error instanceof Error ? error.message : String(error)],
+      warnings,
+      hardcodedPaths,
+      template: null
+    }
+  }
+
   const tplStat = lstatOrNull(templateDir)
   if (!tplStat) {
     return { ok: false, errors: [`Missing template directory: ${templateDir}`], warnings, hardcodedPaths, template: null }
@@ -862,6 +945,9 @@ export function validateBotTemplate(templateDir, options = {}) {
   if (typeof defaultFolder !== 'string' || !VALID_BOT_FOLDER.test(defaultFolder)) {
     errors.push(`Invalid bot.defaultFolder "${defaultFolder}"`)
   }
+  if (!template?.bot || typeof template.bot !== 'object' || Array.isArray(template.bot)) {
+    errors.push('template.bot must be an object')
+  }
   const nameErr = validateBotName(template?.bot?.name)
   if (nameErr) {
     errors.push(`template.bot.name: ${nameErr}`)
@@ -869,6 +955,18 @@ export function validateBotTemplate(templateDir, options = {}) {
   const templateAgent = template?.bot?.agent ?? 'claude'
   if (typeof templateAgent !== 'string' || !VALID_BOT_AGENTS.has(templateAgent)) {
     errors.push(`Invalid bot.agent "${template?.bot?.agent}" (not a supported Orca agent)`)
+  }
+  if (
+    template?.bot?.avatar !== undefined &&
+    template.bot.avatar !== null &&
+    typeof template.bot.avatar !== 'string'
+  ) {
+    errors.push('Invalid bot.avatar (must be a string or null)')
+  }
+  if (template?.bot?.notifications !== undefined && !isValidBotNotifications(template.bot.notifications)) {
+    errors.push(
+      'Invalid bot.notifications (must be an object with boolean needsPermission, taskComplete, and couldNotFinish)'
+    )
   }
   if (
     template?.bot?.sidebarOrder !== undefined &&
@@ -1191,6 +1289,8 @@ function assertNoSymlinkInTargetPath(dstRoot, relSegments) {
 
 function copyTreeRendered(srcRoot, dstRoot, resolvedVars, declaredKeys, allowedScope = null) {
   const writtenFiles = []
+  assertNoSymlinkAncestors(srcRoot, 'Template source directory')
+  assertNoSymlinkAncestors(dstRoot, 'Target directory')
   const srcStat = lstatOrNull(srcRoot)
   if (!srcStat) {
     return writtenFiles
@@ -1239,21 +1339,35 @@ function copyTreeRendered(srcRoot, dstRoot, resolvedVars, declaredKeys, allowedS
   return writtenFiles
 }
 
-function copyTreeRawSafe(srcRoot, dstRoot) {
-  if (!isDirectoryPath(srcRoot)) {
+/** Copies an existing Bot directory verbatim for rollback, preserving files, permissions, symlinks, and empty dirs. */
+function copyTreeVerbatim(srcRoot, dstRoot) {
+  const rootStat = lstatOrNull(srcRoot)
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     return
   }
-  for (const item of listTreeFiles(srcRoot)) {
-    if (item.isSymlink) {
-      continue
+  mkdirSync(dstRoot, { recursive: true })
+  function walk(srcDir, dstDir) {
+    for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+      const srcPath = join(srcDir, entry.name)
+      const dstPath = join(dstDir, entry.name)
+      const st = lstatSync(srcPath)
+      if (st.isSymbolicLink()) {
+        symlinkSync(readlinkSync(srcPath), dstPath)
+      } else if (st.isDirectory()) {
+        mkdirSync(dstPath, { recursive: true })
+        walk(srcPath, dstPath)
+        if (process.platform !== 'win32') {
+          chmodSync(dstPath, st.mode & 0o777)
+        }
+      } else if (st.isFile()) {
+        copyFileSync(srcPath, dstPath)
+        if (process.platform !== 'win32') {
+          chmodSync(dstPath, st.mode & 0o777)
+        }
+      }
     }
-    const safeRel = ensureSafeRelative(item.relPath)
-    const segments = safeRel.split('/')
-    const dstPath = join(dstRoot, ...segments)
-    assertNoSymlinkInTargetPath(dstRoot, segments)
-    mkdirSync(dirname(dstPath), { recursive: true })
-    copyFileSync(item.fullPath, dstPath)
   }
+  walk(srcRoot, dstRoot)
 }
 
 function mergeRestoredBotTools(targetHome, portableTools) {
@@ -1343,29 +1457,9 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
   const declaredKeys = new Set(validation.declaredKeys)
   const resolvedVars = validation.resolvedVars
 
-  const snap = readProfileSnapshot(paths.dbPath, APPLY_DOMAINS, driver)
-  const allBots = mergeStoredBots(snap.values)
-  const existingIdx = allBots.findIndex((b) => b.folder === folder)
   const targetHome = join(paths.botsRoot, folder)
-  const targetHomeStat = assertValidTargetBotHome(targetHome)
-  const targetExists = existingIdx >= 0 || Boolean(targetHomeStat)
+  assertValidTargetBotHome(targetHome)
 
-  const normalizedName = name.toLowerCase()
-  const selfBotId = existingIdx >= 0 ? allBots[existingIdx].id : null
-  const nameConflict = allBots.find(
-    (b) => b.id !== selfBotId && typeof b?.name === 'string' && b.name.trim().toLowerCase() === normalizedName
-  )
-  if (nameConflict) {
-    throw new Error(
-      `Bot name "${name}" is already used by "${nameConflict.name}" (${nameConflict.folder}). Pass --name <unique-name> to choose a distinct name.`
-    )
-  }
-
-  if (targetExists && !allowUpdate && !dryRun) {
-    throw new Error(
-      `Target bot folder "${folder}" already exists. Pass --update (allowUpdate: true) to overwrite it, or pass --folder <new-folder> to create a separate instance.`
-    )
-  }
   const memSeedDir = join(templateDir, 'memory-seed')
   const willInjectMemory = Boolean(includeMemorySeed && isDirectoryPath(memSeedDir) && countTreeFiles(memSeedDir) > 0)
 
@@ -1387,32 +1481,56 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
         }))
     : []
 
-  if (dryRun) {
-    return {
-      dryRun: true,
-      action: existingIdx >= 0 ? 'update' : 'create',
-      slug: template.slug,
-      folder,
-      name,
-      agent,
-      dbPath: paths.dbPath,
-      targetHome,
-      resolvedVars,
-      filesToWrite: templateFilesList,
-      memorySeedFilesToWrite: memorySeedList,
-      injectedMemorySeed: willInjectMemory,
-      schedulesToAdd: renderedSchedules.map((s) => ({ name: s.name, rrule: s.rrule, paused: true })),
-      requirements: template.requirements ?? { agents: [agent], clis: [], notes: [] },
-      warnings: validation.warnings
-    }
-  }
-
+  // Acquire the maintenance lock BEFORE reading the profile snapshot so concurrent writers cannot interleave.
   const accessLock =
-    paths.userDataPath && existsSync(paths.userDataPath)
+    !dryRun && paths.userDataPath && existsSync(paths.userDataPath)
       ? acquireProfileStateMaintenanceLock(paths.userDataPath)
       : null
 
   try {
+    const targetHomeStat = assertValidTargetBotHome(targetHome)
+    const snap = readProfileSnapshot(paths.dbPath, APPLY_DOMAINS, driver)
+    const allBots = mergeStoredBots(snap.values)
+    const existingIdx = allBots.findIndex((b) => b.folder === folder)
+    const targetExists = existingIdx >= 0 || Boolean(targetHomeStat)
+
+    const normalizedName = name.toLowerCase()
+    const selfBotId = existingIdx >= 0 ? allBots[existingIdx].id : null
+    const nameConflict = allBots.find(
+      (b) => b.id !== selfBotId && typeof b?.name === 'string' && b.name.trim().toLowerCase() === normalizedName
+    )
+    if (nameConflict) {
+      throw new Error(
+        `Bot name "${name}" is already used by "${nameConflict.name}" (${nameConflict.folder}). Pass --name <unique-name> to choose a distinct name.`
+      )
+    }
+
+    if (targetExists && !allowUpdate && !dryRun) {
+      throw new Error(
+        `Target bot folder "${folder}" already exists. Pass --update (allowUpdate: true) to overwrite it, or pass --folder <new-folder> to create a separate instance.`
+      )
+    }
+
+    if (dryRun) {
+      return {
+        dryRun: true,
+        action: existingIdx >= 0 ? 'update' : 'create',
+        slug: template.slug,
+        folder,
+        name,
+        agent,
+        dbPath: paths.dbPath,
+        targetHome,
+        resolvedVars,
+        filesToWrite: templateFilesList,
+        memorySeedFilesToWrite: memorySeedList,
+        injectedMemorySeed: willInjectMemory,
+        schedulesToAdd: renderedSchedules.map((s) => ({ name: s.name, rrule: s.rrule, paused: true })),
+        requirements: template.requirements ?? { agents: [agent], clis: [], notes: [] },
+        warnings: validation.warnings
+      }
+    }
+
     let backupPath = null
     if (existsSync(paths.dbPath)) {
       const { backupDir, backupDb } = backupProfileDatabase(paths.dbPath, paths.profileDir)
@@ -1433,48 +1551,57 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
     const automations = Array.isArray(snap.values.automations) ? structuredClone(snap.values.automations) : []
 
     const now = Date.now()
-    const rollbackDir = mkdtempSync(join(tmpdir(), 'orca-bot-rollback-'))
     const existedBefore = Boolean(targetHomeStat)
+    const rollbackDir = existedBefore ? mkdtempSync(join(tmpdir(), 'orca-bot-rollback-')) : null
+    const savedCopy = rollbackDir ? join(rollbackDir, folder) : null
+    let keepRollbackBackup = false
     let restoredAutomations = 0
     let targetMutated = false
 
     try {
-      if (existedBefore) {
-        const savedCopy = join(rollbackDir, folder)
-        mkdirSync(savedCopy, { recursive: true })
-        copyTreeRawSafe(targetHome, savedCopy)
+      if (existedBefore && savedCopy) {
+        copyTreeVerbatim(targetHome, savedCopy)
       }
 
-    mkdirSync(paths.botsRoot, { recursive: true })
-    // Matches Orca's jDn(): only match local Bots group without a remote connectionId.
-    let botsGroup = projectGroups.find(
-      (g) =>
-        !g?.connectionId &&
-        typeof g?.parentPath === 'string' &&
-        normalizePathForCompare(g.parentPath) === normalizePathForCompare(paths.botsRoot)
-    )
-    if (!botsGroup) {
-      // Matches Orca's dto()/fQd() ProjectGroup schema.
-      botsGroup = {
-        id: randomUUID(),
-        name: 'Bots',
-        parentPath: paths.botsRoot,
-        connectionId: null,
-        parentGroupId: null,
-        createdFrom: 'manual',
-        tabOrder: projectGroups.length,
-        isCollapsed: false,
-        color: null,
-        createdAt: now,
-        updatedAt: now
+      mkdirSync(paths.botsRoot, { recursive: true })
+      assertNoSymlinkAncestors(targetHome, 'Target bot directory')
+      // Matches Orca's jDn(): only match local Bots group without a remote connectionId.
+      let botsGroup = projectGroups.find(
+        (g) =>
+          !g?.connectionId &&
+          typeof g?.parentPath === 'string' &&
+          normalizePathForCompare(g.parentPath) === normalizePathForCompare(paths.botsRoot)
+      )
+      if (!botsGroup) {
+        // Matches Orca's dto()/fQd() ProjectGroup schema.
+        botsGroup = {
+          id: randomUUID(),
+          name: 'Bots',
+          parentPath: paths.botsRoot,
+          connectionId: null,
+          parentGroupId: null,
+          createdFrom: 'manual',
+          tabOrder: projectGroups.length,
+          isCollapsed: false,
+          color: null,
+          createdAt: now,
+          updatedAt: now
+        }
+        projectGroups.push(botsGroup)
       }
-      projectGroups.push(botsGroup)
-    }
 
-    targetMutated = true
-    mkdirSync(targetHome, { recursive: true })
-    assertNoSymlinkInTargetPath(targetHome, ['memory'])
-    mkdirSync(join(targetHome, 'memory'), { recursive: true })
+      targetMutated = true
+      mkdirSync(targetHome, { recursive: true })
+      const realBotsRoot = realpathSync(paths.botsRoot)
+      const realTargetHome = realpathSync(targetHome)
+      if (
+        normalizePathForCompare(dirname(realTargetHome)) !== normalizePathForCompare(realBotsRoot) ||
+        basename(realTargetHome).toLowerCase() !== folder.toLowerCase()
+      ) {
+        throw new Error(`Target bot directory resolved outside botsRoot: ${targetHome}`)
+      }
+      assertNoSymlinkInTargetPath(targetHome, ['memory'])
+      mkdirSync(join(targetHome, 'memory'), { recursive: true })
 
     // Clean stale skills on update so removed skills do not linger.
     const targetSkillsDir = join(targetHome, 'skills')
@@ -1561,17 +1688,17 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
         }
       }
       const resolvedAvatar =
-        portableBot.avatar !== undefined ? portableBot.avatar : prev.avatar
-      const nextAvatar =
-        uploadedAvatarTag && (typeof resolvedAvatar !== 'string' || !resolvedAvatar.startsWith('upload:'))
-          ? uploadedAvatarTag
-          : resolvedAvatar
+        portableBot.avatar !== undefined ? portableBot.avatar : (prev.avatar ?? null)
+      // Always normalize to upload:<sha256_16> matching actual avatar.png bytes when an avatar file is written.
+      const nextAvatar = uploadedAvatarTag ?? resolvedAvatar
       savedBot = {
         ...prev,
         name,
         agent,
         avatar: nextAvatar,
-        notifications: portableBot.notifications ?? prev.notifications,
+        notifications:
+          portableBot.notifications ??
+          (isValidBotNotifications(prev.notifications) ? prev.notifications : { ...DEFAULT_BOT_NOTIFICATIONS }),
         updatedAt: now
       }
       allBots[existingIdx] = savedBot
@@ -1597,10 +1724,7 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
         createdAt: now,
         updatedAt: now
       })
-      const nextAvatar =
-        uploadedAvatarTag && (typeof portableBot.avatar !== 'string' || !portableBot.avatar.startsWith('upload:'))
-          ? uploadedAvatarTag
-          : (portableBot.avatar ?? null)
+      const nextAvatar = uploadedAvatarTag ?? (portableBot.avatar ?? null)
       // IMPORTANT: omit `firstRun` completely (Orca's BotSchema requires `z.literal(true).optional()`, rejecting `false`).
       savedBot = {
         id: botId,
@@ -1616,11 +1740,7 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
         ...(portableBot.permissionMode !== undefined ? { permissionMode: portableBot.permissionMode } : {}),
         ...(portableBot.sidebarOrder !== undefined ? { sidebarOrder: portableBot.sidebarOrder } : {}),
         paused: false,
-        notifications: portableBot.notifications ?? {
-          needsPermission: true,
-          taskComplete: true,
-          couldNotFinish: true
-        },
+        notifications: portableBot.notifications ?? { ...DEFAULT_BOT_NOTIFICATIONS },
         members: [],
         slack: null,
         linear: null,
@@ -1674,7 +1794,8 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
           ...(!dropIncompatibleLaunch && item.extraAgentArgs ? { extraAgentArgs: item.extraAgentArgs } : {}),
           runContext: null,
           sourceContext: null,
-          // Matches Orca's createPausedSchedule / nEa / fPR runtime contract (runsIn: 'new', resultsTo: 'chat').
+          // Matches Orca's createPausedSchedule output (`runsIn: 'new'`, `resultsTo: 'chat'`).
+          // `resultsTo` defaults to `'chat'` at runtime; explicit `runsIn: 'new'` matches request schemas and enables ephemeral session release.
           bot: { botId: savedBot.id, runsIn: 'new', resultsTo: 'chat' },
           projectId: '',
           executionTargetType: 'local',
@@ -1699,15 +1820,20 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
       }
     }
 
+    accessLock?.assertActive()
     const partitioned = partitionStoredBots(allBots)
-    const { revision } = driver.writeDocuments(paths.dbPath, {
-      bots: partitioned.bots,
-      botsNewerAgents: partitioned.botsNewerAgents,
-      botOrder: partitioned.botOrder,
-      projectGroups,
-      folderWorkspaces,
-      automations
-    })
+    const { revision } = driver.writeDocuments(
+      paths.dbPath,
+      {
+        bots: partitioned.bots,
+        botsNewerAgents: partitioned.botsNewerAgents,
+        botOrder: partitioned.botOrder,
+        projectGroups,
+        folderWorkspaces,
+        automations
+      },
+      { expectedRevision: snap.revision }
+    )
 
     return {
       dryRun: false,
@@ -1728,17 +1854,29 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
     if (targetMutated) {
       try {
         rmSync(targetHome, { recursive: true, force: true })
-        if (existedBefore) {
+        if (existedBefore && savedCopy) {
           mkdirSync(targetHome, { recursive: true })
-          copyTreeRawSafe(join(rollbackDir, folder), targetHome)
+          copyTreeVerbatim(savedCopy, targetHome)
         }
-      } catch {
-        // Preserve original failure as primary error.
+      } catch (rollbackError) {
+        keepRollbackBackup = Boolean(existedBefore && savedCopy && existsSync(savedCopy))
+        const origMsg = error instanceof Error ? error.message : String(error)
+        const rbMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+        const backupHint = keepRollbackBackup
+          ? ` Original bot directory backup was preserved at: ${savedCopy}`
+          : ''
+        const combined = new Error(`${origMsg} (rollback failed: ${rbMsg}.${backupHint})`, { cause: error })
+        if (keepRollbackBackup) {
+          combined.rollbackBackupPath = savedCopy
+        }
+        throw combined
       }
     }
     throw error
     } finally {
-      rmSync(rollbackDir, { recursive: true, force: true })
+      if (rollbackDir && !keepRollbackBackup) {
+        rmSync(rollbackDir, { recursive: true, force: true })
+      }
     }
   } finally {
     accessLock?.release()

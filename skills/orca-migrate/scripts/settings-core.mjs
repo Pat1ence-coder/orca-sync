@@ -6,7 +6,7 @@ import {
   nodeSqliteDriver,
   readProfileSnapshot
 } from './orca-store.mjs'
-import { findHardcodedPathsInText, findSecretsInJson } from './template-core.mjs'
+import { assertNoSymlinkAncestors, findHardcodedPathsInText, findSecretsInJson } from './template-core.mjs'
 
 export const SETTINGS_FORMAT_VERSION = 1
 
@@ -357,6 +357,18 @@ export function validateSettingsBundle(bundlePath) {
   const warnings = []
   const hardcodedPaths = []
 
+  try {
+    assertNoSymlinkAncestors(bundlePath, 'Settings file')
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [error instanceof Error ? error.message : String(error)],
+      warnings,
+      hardcodedPaths,
+      bundle: null
+    }
+  }
+
   let bundleStat
   try {
     bundleStat = lstatSync(bundlePath)
@@ -434,68 +446,68 @@ export function applySettingsBundleToProfile(paths, bundlePath, options = {}, dr
     selectedCategorySet = new Set(categories)
   }
 
-  const snap = readProfileSnapshot(paths.dbPath, ['settings'], driver)
-  const existing =
-    snap.values.settings && typeof snap.values.settings === 'object' && !Array.isArray(snap.values.settings)
-      ? structuredClone(snap.values.settings)
-      : {}
-
-  const changedKeys = []
-  const unchangedKeys = []
-  const skippedByCategory = []
-  const nextSettings = structuredClone(existing)
-
-  for (const [key, value] of Object.entries(validation.bundle.settings)) {
-    const cat = KEY_TO_CATEGORY.get(key)
-    if (selectedCategorySet && (!cat || !selectedCategorySet.has(cat))) {
-      skippedByCategory.push(key)
-      continue
-    }
-    const cleanValue = sanitizeSettingValue(key, value)
-    // For nested objects with local path fields (notifications/voice), preserve target host's local path subfields.
-    let mergedValue = cleanValue
-    if (key === 'notifications' && existing.notifications?.customSoundPath !== undefined) {
-      mergedValue = { ...cleanValue, customSoundPath: existing.notifications.customSoundPath }
-    } else if (key === 'voice' && existing.voice?.modelsDir !== undefined) {
-      mergedValue = { ...cleanValue, modelsDir: existing.voice.modelsDir }
-    }
-
-    if (JSON.stringify(existing[key]) === JSON.stringify(mergedValue)) {
-      unchangedKeys.push(key)
-    } else {
-      changedKeys.push(key)
-      nextSettings[key] = mergedValue
-    }
-  }
-
-  if (dryRun) {
-    return {
-      dryRun: true,
-      dbPath: paths.dbPath,
-      changedKeys,
-      unchangedKeys,
-      skippedByCategory,
-      warnings: validation.warnings
-    }
-  }
-
-  if (changedKeys.length === 0) {
-    return {
-      dryRun: false,
-      changedKeys: [],
-      unchangedKeys,
-      skippedByCategory,
-      backupPath: null,
-      revision: snap.revision
-    }
-  }
-
   const accessLock =
-    paths.userDataPath && existsSync(paths.userDataPath)
+    !dryRun && paths.userDataPath && existsSync(paths.userDataPath)
       ? acquireProfileStateMaintenanceLock(paths.userDataPath)
       : null
 
   try {
+    const snap = readProfileSnapshot(paths.dbPath, ['settings'], driver)
+    const existing =
+      snap.values.settings && typeof snap.values.settings === 'object' && !Array.isArray(snap.values.settings)
+        ? structuredClone(snap.values.settings)
+        : {}
+
+    const changedKeys = []
+    const unchangedKeys = []
+    const skippedByCategory = []
+    const nextSettings = structuredClone(existing)
+
+    for (const [key, value] of Object.entries(validation.bundle.settings)) {
+      const cat = KEY_TO_CATEGORY.get(key)
+      if (selectedCategorySet && (!cat || !selectedCategorySet.has(cat))) {
+        skippedByCategory.push(key)
+        continue
+      }
+      const cleanValue = sanitizeSettingValue(key, value)
+      // For nested objects with local path fields (notifications/voice), preserve target host's local path subfields.
+      let mergedValue = cleanValue
+      if (key === 'notifications' && existing.notifications?.customSoundPath !== undefined) {
+        mergedValue = { ...cleanValue, customSoundPath: existing.notifications.customSoundPath }
+      } else if (key === 'voice' && existing.voice?.modelsDir !== undefined) {
+        mergedValue = { ...cleanValue, modelsDir: existing.voice.modelsDir }
+      }
+
+      if (JSON.stringify(existing[key]) === JSON.stringify(mergedValue)) {
+        unchangedKeys.push(key)
+      } else {
+        changedKeys.push(key)
+        nextSettings[key] = mergedValue
+      }
+    }
+
+    if (dryRun) {
+      return {
+        dryRun: true,
+        dbPath: paths.dbPath,
+        changedKeys,
+        unchangedKeys,
+        skippedByCategory,
+        warnings: validation.warnings
+      }
+    }
+
+    if (changedKeys.length === 0) {
+      return {
+        dryRun: false,
+        changedKeys: [],
+        unchangedKeys,
+        skippedByCategory,
+        backupPath: null,
+        revision: snap.revision
+      }
+    }
+
     let backupPath = null
     if (existsSync(paths.dbPath)) {
       const { backupDir, backupDb } = backupProfileDatabase(paths.dbPath, paths.profileDir)
@@ -509,7 +521,12 @@ export function applySettingsBundleToProfile(paths, bundlePath, options = {}, dr
       backupPath = backupDb
     }
 
-    const { revision } = driver.writeDocuments(paths.dbPath, { settings: nextSettings })
+    accessLock?.assertActive()
+    const { revision } = driver.writeDocuments(
+      paths.dbPath,
+      { settings: nextSettings },
+      { expectedRevision: snap.revision }
+    )
 
     return {
       dryRun: false,

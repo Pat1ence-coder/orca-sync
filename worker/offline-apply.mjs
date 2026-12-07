@@ -7,6 +7,7 @@ import {
   isPidAlive,
   releaseApplyLockOwned,
   updateApplyLockOwned,
+  verifyApplyLockOwned,
   verifyProcessIdentityForSignal
 } from '../skills/orca-migrate/scripts/orca-store.mjs'
 import { applyBotTemplateToProfile } from '../skills/orca-migrate/scripts/template-core.mjs'
@@ -99,22 +100,42 @@ function safeWriteReceipt(receiptPath, receipt) {
   }
 }
 
+function assertApplyLockOwned(plan, phase) {
+  if (!plan.lockPath) {
+    return
+  }
+  const check = verifyApplyLockOwned(plan.lockPath, {
+    token: plan.lockToken ?? null,
+    pid: process.pid
+  })
+  if (!check.ok) {
+    throw new Error(`Lost apply.lock ownership ${phase}: ${check.reason}`)
+  }
+}
+
 export async function runOfflineApply(planPath, options = {}) {
   const plan = JSON.parse(readFileSync(planPath, 'utf8'))
   const timeoutMs = options.timeoutMs ?? plan.waitTimeoutMs ?? DEFAULT_AUTO_QUIT_TIMEOUT_MS
   const settleMs = options.settleMs ?? POST_EXIT_SETTLE_MS
   let didQuit = false
 
-  if (plan.lockPath && plan.lockToken) {
-    updateApplyLockOwned(plan.lockPath, plan.lockToken, { pid: process.pid, stage: 'running' })
-  }
-
   try {
+    if (plan.lockPath) {
+      if (plan.lockToken) {
+        if (!updateApplyLockOwned(plan.lockPath, plan.lockToken, { pid: process.pid, stage: 'running' })) {
+          throw new Error(`Lost apply.lock ownership before starting offline apply (${plan.lockPath})`)
+        }
+      } else {
+        assertApplyLockOwned(plan, 'before starting offline apply')
+      }
+    }
+
     if (plan.initialDelayMs > 0) {
       await sleep(plan.initialDelayMs)
     }
 
     if (plan.autoQuit && plan.orcaPid) {
+      assertApplyLockOwned(plan, 'before requesting Orca quit')
       console.log(`[orca-bot-templates] Requesting graceful quit for Orca PID ${plan.orcaPid}`)
       requestGracefulQuit(plan.orcaPid, plan.platform, plan.orcaIdentity ?? null)
     }
@@ -144,6 +165,8 @@ export async function runOfflineApply(planPath, options = {}) {
         )
       }
     }
+
+    assertApplyLockOwned(plan, 'before writing profile database')
 
     console.log(`[orca-bot-templates] Instantiating template ${plan.templateDir} into ${plan.paths.dbPath}`)
     const result = applyBotTemplateToProfile(

@@ -37,13 +37,15 @@ export function syncTemplateVarsOnRescan(
   return nextVars
 }
 
-/** Computes effective target folder and whether it already exists among local Bots. */
+/** Computes effective target folder and whether it already exists in DB Bots or on disk under botsRoot. */
 export function resolveTargetFolderState(
   targetFolderDraft: string,
   defaultFolder: string,
-  localBots: Pick<LocalBotSummary, 'folder'>[]
+  localBots: Pick<LocalBotSummary, 'folder'>[],
+  existingBotFolders: readonly string[] = []
 ): { effectiveFolder: string; existsLocally: boolean } {
   const effectiveFolder = targetFolderDraft.trim() || defaultFolder
-  const existsLocally = localBots.some((b) => b.folder === effectiveFolder)
+  const existsLocally =
+    localBots.some((b) => b.folder === effectiveFolder) || existingBotFolders.includes(effectiveFolder)
   return { effectiveFolder, existsLocally }
 }
