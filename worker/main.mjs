@@ -1,54 +1,56 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isPidAlive, resolveOrcaPaths } from '../skills/orca-migrate/scripts/orca-store.mjs'
 import {
+  acquireApplyLockAtomic,
+  releaseApplyLockOwned,
+  resolveApplyLockPath,
+  resolveOrcaHostTarget,
+  resolveOrcaPaths,
+  resolveSyncHome,
+  updateApplyLockOwned
+} from '../skills/orca-migrate/scripts/orca-store.mjs'
+import {
+  assertValidTargetBotHome,
   buildExportGitCommands,
   buildPullGitCommands,
   expandLocalPath,
   exportBotTemplate,
   inspectTemplatesFolder,
   listLocalBots,
+  VALID_BOT_AGENTS,
   VALID_BOT_FOLDER,
+  validateBotName,
   validateBotTemplate
 } from '../skills/orca-migrate/scripts/template-core.mjs'
 import { resolveRelaunchTarget } from './offline-apply.mjs'
 
 const WORKER_DIR = dirname(fileURLToPath(import.meta.url))
-const SYNC_HOME = join(homedir(), '.orca-profile-sync')
-const RECEIPT_PATH = join(SYNC_HOME, 'last-apply-result.json')
-const APPLY_LOG_PATH = join(SYNC_HOME, 'offline-apply.log')
-const APPLY_LOCK_PATH = join(SYNC_HOME, 'apply.lock')
 const MANUAL_QUIT_TIMEOUT_MS = 10 * 60 * 1000
 
-function readLastReceipt() {
-  if (!existsSync(RECEIPT_PATH)) {
-    return null
-  }
-  try {
-    return JSON.parse(readFileSync(RECEIPT_PATH, 'utf8'))
-  } catch {
-    return null
+function getSyncPaths() {
+  const syncHome = resolveSyncHome()
+  return {
+    syncHome,
+    receiptPath: join(syncHome, 'last-apply-result.json'),
+    applyLogPath: join(syncHome, 'offline-apply.log'),
+    applyLockPath: resolveApplyLockPath()
   }
 }
 
-function checkActiveApplyLock() {
-  if (!existsSync(APPLY_LOCK_PATH)) {
+function readLastReceipt() {
+  const { receiptPath } = getSyncPaths()
+  if (!existsSync(receiptPath)) {
     return null
   }
   try {
-    const lock = JSON.parse(readFileSync(APPLY_LOCK_PATH, 'utf8'))
-    if (Number.isInteger(lock?.pid) && isPidAlive(lock.pid)) {
-      return lock.pid
-    }
+    return JSON.parse(readFileSync(receiptPath, 'utf8'))
   } catch {
-    // Stale or corrupt lockfile.
+    return null
   }
-  rmSync(APPLY_LOCK_PATH, { force: true })
-  return null
 }
 
 async function readPluginConfig(orca) {
@@ -57,7 +59,7 @@ async function readPluginConfig(orca) {
   const rawLocalRepoPath = String((await orca.settings.get('localRepoPath')) ?? '').trim()
   const localRepoPath = expandLocalPath(rawLocalRepoPath)
   const autoRestartOnApply = (await orca.settings.get('autoRestartOnApply')) !== false
-  return { repoUrl, branch, localRepoPath, autoRestartOnApply }
+  return { repoUrl, branch, localRepoPathSetting: rawLocalRepoPath, localRepoPath, autoRestartOnApply }
 }
 
 async function notify(orca, title, body) {
@@ -108,6 +110,7 @@ async function buildOverview(orca) {
     repoUrl: config.repoUrl,
     branch: config.branch,
     localRepoPath: config.localRepoPath,
+    localRepoPathSetting: config.localRepoPathSetting,
     hasGitDir,
     autoRestartOnApply: config.autoRestartOnApply,
     canAutoRestart: relaunch !== null,
@@ -185,87 +188,118 @@ export default async function activate(orca) {
   orca.panels.handle('sync.exportTemplate', async (input) => handleExportTemplate(input))
 
   orca.panels.handle('sync.instantiateTemplate', async (input) => {
-    const activePid = checkActiveApplyLock()
-    if (activePid !== null) {
-      throw new Error(`已有离线创建任务正在等待执行（PID ${activePid}），请勿重复触发。`)
-    }
+    const { syncHome, receiptPath, applyLogPath, applyLockPath } = getSyncPaths()
+    // Acquire apply.lock atomically BEFORE any async work so concurrent clicks/RPC calls cannot race.
+    const lock = acquireApplyLockAtomic(applyLockPath, { pid: process.pid, stage: 'preparing' })
 
-    const paths = resolveOrcaPaths()
-    const config = await readPluginConfig(orca)
-    const slug = String(input?.slug ?? '').trim()
-    if (!VALID_BOT_FOLDER.test(slug)) {
-      throw new Error(`模板标识不合法："${slug}"`)
-    }
-    const templateDir = join(config.localRepoPath, 'bots', slug)
-    const vars = input?.vars && typeof input.vars === 'object' ? input.vars : {}
-    const includeMemorySeed = Boolean(input?.includeMemorySeed)
-
-    // Pre-validate template & required variables BEFORE asking Orca to quit.
-    const check = validateBotTemplate(templateDir, { vars, includeMemorySeed })
-    if (!check.ok) {
-      throw new Error(`模板校验未通过：${check.errors.join('；')}`)
-    }
-
-    const targetFolder = input?.targetFolder?.trim() || undefined
-    if (targetFolder && !VALID_BOT_FOLDER.test(targetFolder)) {
-      throw new Error(`目标目录名不合法："${targetFolder}"（仅支持小写字母、数字和连字符）`)
-    }
-
-    const relaunch = resolveRelaunchTarget(process.execPath, process.env, process.platform)
-    const requestedAutoRestart = input?.autoRestart ?? config.autoRestartOnApply
-    if (requestedAutoRestart && relaunch === null) {
-      throw new Error('当前为无头 Runtime，不支持自动重启桌面客户端；请关闭自动重启，或在远端使用 orca-migrate Agent Skill。')
-    }
-    const autoRestart = Boolean(requestedAutoRestart && relaunch !== null)
-
-    const planPath = join(tmpdir(), `orca-bot-template-plan-${randomUUID()}.json`)
-    const plan = {
-      orcaPid: process.ppid,
-      platform: process.platform,
-      relaunch,
-      initialDelayMs: 400,
-      waitTimeoutMs: autoRestart ? 60_000 : MANUAL_QUIT_TIMEOUT_MS,
-      autoQuit: autoRestart,
-      autoRelaunch: autoRestart,
-      lockPath: APPLY_LOCK_PATH,
-      paths,
-      templateDir,
-      vars,
-      targetFolder,
-      targetName: input?.targetName?.trim() || undefined,
-      includeMemorySeed,
-      restoreAutomations: Boolean(input?.restoreAutomations),
-      receiptPath: RECEIPT_PATH
-    }
-    writeFileSync(planPath, JSON.stringify(plan, null, 2), 'utf8')
-
-    mkdirSync(SYNC_HOME, { recursive: true })
-    const logFd = openSync(APPLY_LOG_PATH, 'a')
     try {
-      const helperScript = join(WORKER_DIR, 'offline-apply.mjs')
-      const child = spawn(process.execPath, [helperScript, planPath], {
-        detached: true,
-        stdio: ['ignore', logFd, logFd],
-        windowsHide: true,
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
-      })
-      if (child.pid) {
-        writeFileSync(
-          APPLY_LOCK_PATH,
-          JSON.stringify({ pid: child.pid, createdAt: new Date().toISOString() }),
-          'utf8'
-        )
+      const paths = resolveOrcaPaths()
+      const config = await readPluginConfig(orca)
+      const slug = String(input?.slug ?? '').trim()
+      if (!VALID_BOT_FOLDER.test(slug)) {
+        throw new Error(`模板标识不合法："${slug}"`)
       }
-      child.unref()
-    } finally {
-      closeSync(logFd)
-    }
+      const templateDir = join(config.localRepoPath, 'bots', slug)
+      const vars = input?.vars && typeof input.vars === 'object' ? input.vars : {}
+      const includeMemorySeed = Boolean(input?.includeMemorySeed)
 
-    const message = autoRestart
-      ? '离线创建已就绪：Orca 即将安全退出、备份原库并自动重启…'
-      : '离线创建已待命（有效期 10 分钟）：请手动退出 Orca，脚本会在退出后自动备份并创建 Bot。'
-    orca.panels.post('sync.status', { level: 'info', message })
-    return { armed: true, logPath: APPLY_LOG_PATH, planPath, message }
+      // Pre-validate template & required variables BEFORE asking Orca to quit.
+      const check = validateBotTemplate(templateDir, { vars, includeMemorySeed })
+      if (!check.ok) {
+        throw new Error(`模板校验未通过：${check.errors.join('；')}`)
+      }
+
+      const targetFolder = input?.targetFolder?.trim() || undefined
+      if (targetFolder && !VALID_BOT_FOLDER.test(targetFolder)) {
+        throw new Error(`目标目录名不合法："${targetFolder}"（仅支持小写字母、数字和连字符）`)
+      }
+      const effectiveFolder = targetFolder || check.template.bot.defaultFolder || check.template.slug
+      const rawTargetName = input?.targetName !== undefined ? input.targetName : check.template.bot.name
+      const nameErr = validateBotName(rawTargetName)
+      if (nameErr) {
+        throw new Error(`Bot 名称不合法：${nameErr}`)
+      }
+      const effectiveName = rawTargetName.trim()
+      const targetAgent = input?.targetAgent?.trim() || undefined
+      if (targetAgent && !VALID_BOT_AGENTS.has(targetAgent)) {
+        throw new Error(`目标 Agent 不受支持："${targetAgent}"`)
+      }
+      const targetHomeStat = assertValidTargetBotHome(join(paths.botsRoot, effectiveFolder))
+      const localBots = listLocalBots(paths)
+      const existingBot = localBots.find((b) => b.folder === effectiveFolder)
+      const nameConflict = localBots.find(
+        (b) => b.id !== existingBot?.id && b.name.trim().toLowerCase() === effectiveName.toLowerCase()
+      )
+      if (nameConflict) {
+        throw new Error(`Bot 名称 "${effectiveName}" 与已有 Bot "${nameConflict.name}" 重名，请修改名称。`)
+      }
+      const allowUpdate = Boolean(input?.allowUpdate)
+      if ((existingBot || targetHomeStat) && !allowUpdate) {
+        throw new Error(`目标目录 "${effectiveFolder}" 已存在，请勾选确认覆盖，或改用新的目标目录名。`)
+      }
+
+      const relaunch = resolveRelaunchTarget(process.execPath, process.env, process.platform)
+      const requestedAutoRestart = input?.autoRestart ?? config.autoRestartOnApply
+      if (requestedAutoRestart && relaunch === null) {
+        throw new Error('当前为无头 Runtime，不支持自动重启桌面客户端；请关闭自动重启，或在远端使用 orca-migrate Agent Skill。')
+      }
+      const autoRestart = Boolean(requestedAutoRestart && relaunch !== null)
+
+      const hostTarget = resolveOrcaHostTarget(paths.userDataPath, process.ppid)
+      const planPath = join(tmpdir(), `orca-bot-template-plan-${randomUUID()}.json`)
+      const plan = {
+        orcaPid: hostTarget.pid,
+        orcaPidSource: hostTarget.source,
+        orcaIdentity: hostTarget.identity,
+        platform: process.platform,
+        relaunch,
+        initialDelayMs: 400,
+        waitTimeoutMs: autoRestart ? 60_000 : MANUAL_QUIT_TIMEOUT_MS,
+        autoQuit: autoRestart,
+        autoRelaunch: autoRestart,
+        lockPath: applyLockPath,
+        lockToken: lock.token,
+        paths,
+        templateDir,
+        vars,
+        targetFolder,
+        targetName: input?.targetName?.trim() || undefined,
+        targetAgent,
+        allowUpdate,
+        includeMemorySeed,
+        restoreAutomations: Boolean(input?.restoreAutomations),
+        receiptPath
+      }
+      writeFileSync(planPath, JSON.stringify(plan, null, 2), 'utf8')
+
+      mkdirSync(syncHome, { recursive: true })
+      const logFd = openSync(applyLogPath, 'a')
+      try {
+        const helperScript = join(WORKER_DIR, 'offline-apply.mjs')
+        const child = spawn(process.execPath, [helperScript, planPath], {
+          detached: true,
+          stdio: ['ignore', logFd, logFd],
+          windowsHide: true,
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+        })
+        if (!child.pid) {
+          throw new Error('无法启动离线执行脚本（offline-apply.mjs）。')
+        }
+        updateApplyLockOwned(applyLockPath, lock.token, { pid: child.pid, stage: 'waiting' })
+        child.unref()
+      } finally {
+        closeSync(logFd)
+      }
+
+      const message = autoRestart
+        ? '离线创建已就绪：Orca 即将安全退出、备份原库并自动重启…'
+        : '离线创建已待命（有效期 10 分钟）：请手动退出 Orca，脚本会在退出后自动备份并创建 Bot。'
+      orca.panels.post('sync.status', { level: 'info', message })
+      return { armed: true, logPath: applyLogPath, planPath, message }
+    } catch (error) {
+      releaseApplyLockOwned(applyLockPath, { token: lock.token })
+      throw error
+    }
   })
 
   orca.commands.register('scanTemplates', async () => {

@@ -76,6 +76,7 @@ export interface SyncOverview {
   repoUrl: string
   branch: string
   localRepoPath: string
+  localRepoPathSetting: string
   hasGitDir: boolean
   autoRestartOnApply: boolean
   canAutoRestart: boolean
@@ -110,6 +111,7 @@ export interface InstantiateTemplateRequest {
   vars: Record<string, string>
   targetFolder?: string
   targetName?: string
+  allowUpdate?: boolean
   includeMemorySeed: boolean
   restoreAutomations: boolean
   autoRestart: boolean

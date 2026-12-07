@@ -1,7 +1,15 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { detectRunningOrca, isPidAlive, resolveOrcaPaths } from './orca-store.mjs'
+import {
+  checkActiveApplyLock,
+  detectRunningOrca,
+  isPidAlive,
+  readProfileSnapshot,
+  resolveApplyLockPath,
+  resolveOrcaPaths,
+  verifyProcessIdentityForSignal
+} from './orca-store.mjs'
 import {
   ALL_SETTINGS_CATEGORIES,
   applySettingsBundleToProfile,
@@ -9,11 +17,15 @@ import {
   validateSettingsBundle
 } from './settings-core.mjs'
 import {
+  APPLY_DOMAINS,
   applyBotTemplateToProfile,
   assertValidTargetBotHome,
   exportBotTemplate,
   listLocalBots,
+  mergeStoredBots,
+  VALID_BOT_AGENTS,
   VALID_BOT_FOLDER,
+  validateBotName,
   validateBotTemplate
 } from './template-core.mjs'
 
@@ -50,6 +62,15 @@ function parseCsvList(raw) {
     .filter(Boolean)
 }
 
+function assertNoActivePluginApplyLock() {
+  const activeLock = checkActiveApplyLock(resolveApplyLockPath())
+  if (activeLock) {
+    throw new Error(
+      `Another offline apply task is active (PID ${activeLock.pid}, lock ${activeLock.lockPath}); aborting to avoid concurrent DB writes.`
+    )
+  }
+}
+
 /** Ensures Orca / orcad is not holding profile-state.db before any offline write. */
 async function ensureOrcaStopped(paths, { stopOrcad = false } = {}) {
   const proc = detectRunningOrca(paths.userDataPath)
@@ -63,6 +84,16 @@ async function ensureOrcaStopped(paths, { stopOrcad = false } = {}) {
         `Remote orcad is running (PID ${proc.pid}). Disconnect Orca Desktop from this SSH host first, then stop orcad or re-run with --stop-orcad.`
       )
     }
+    if (proc.kind === 'restarting') {
+      throw new Error(
+        `Orca runtime is currently restarting (${proc.source}). Wait for restart to finish and stop Orca before running apply.`
+      )
+    }
+    if (proc.kind === 'participant' || proc.kind === 'maintenance') {
+      throw new Error(
+        `Profile state is currently held by an active ${proc.kind} (${proc.pid ? `PID ${proc.pid}, ` : ''}${proc.source}). Stop Orca/orcad before running apply.`
+      )
+    }
     throw new Error(
       `Orca Desktop is running (PID ${proc.pid}). Quit Orca Desktop completely before running apply.`
     )
@@ -70,7 +101,14 @@ async function ensureOrcaStopped(paths, { stopOrcad = false } = {}) {
 
   if (proc.kind !== 'orcad') {
     throw new Error(
-      `--stop-orcad only stops headless remote orcad; Orca Desktop (PID ${proc.pid}) must be quit cleanly before running apply.`
+      `--stop-orcad only stops headless remote orcad; detected ${proc.kind}${proc.pid ? ` (PID ${proc.pid})` : ''} (${proc.source}) which must stop cleanly before running apply.`
+    )
+  }
+
+  const identityCheck = verifyProcessIdentityForSignal(proc.pid, proc)
+  if (!identityCheck.ok) {
+    throw new Error(
+      `Refusing to send SIGTERM to PID ${proc.pid}: ${identityCheck.reason}. Verify orcad is not running and remove stale ${proc.source} if appropriate.`
     )
   }
 
@@ -122,7 +160,7 @@ function printUsage() {
       '  export <bot-folder> --out <template-dir> [--slug <slug>] [--description <text>] [--with-memory-seed] [--user-data <dir>] [--json]',
       '  validate <template-dir> [--vars <vars.json>] [--include-memory-seed] [--json]',
       '  apply <template-dir> [--vars <vars.json>] [--folder <folder>] [--name <name>] [--agent <agent>]',
-      '        [--include-memory-seed] [--restore-automations] [--stop-orcad] [--dry-run] [--user-data <dir>] [--json]',
+      '        [--update] [--include-memory-seed] [--restore-automations] [--stop-orcad] [--dry-run] [--user-data <dir>] [--json]',
       '',
       'Experimental General Settings commands (requires --experimental-settings + user confirmation):',
       `  export-settings --out <file> --experimental-settings [--categories ${ALL_SETTINGS_CATEGORIES.join(',')}] [--include-keys k1,k2] [--user-data <dir>] [--json]`,
@@ -157,6 +195,7 @@ async function main() {
       'with-memory-seed': { type: 'boolean', default: false },
       'include-memory-seed': { type: 'boolean', default: false },
       'restore-automations': { type: 'boolean', default: false },
+      update: { type: 'boolean', default: false },
       'stop-orcad': { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       'experimental-settings': { type: 'boolean', default: false },
@@ -251,7 +290,35 @@ async function main() {
       if (!VALID_BOT_FOLDER.test(folder)) {
         throw new Error(`Invalid target bot folder "${folder}" (must match ${VALID_BOT_FOLDER})`)
       }
-      assertValidTargetBotHome(join(paths.botsRoot, folder))
+      const rawName = flags.name !== undefined ? flags.name : validation.template.bot.name
+      const nameErr = validateBotName(rawName)
+      if (nameErr) {
+        throw new Error(`Invalid target bot name: ${nameErr}`)
+      }
+      const targetName = rawName.trim()
+      const agent = flags.agent !== undefined ? String(flags.agent).trim() : validation.template.bot.agent || 'claude'
+      if (!VALID_BOT_AGENTS.has(agent)) {
+        throw new Error(`Invalid target agent "${agent}" (not a supported Orca agent)`)
+      }
+      const targetHomeStat = assertValidTargetBotHome(join(paths.botsRoot, folder))
+      const snap = readProfileSnapshot(paths.dbPath, APPLY_DOMAINS)
+      const allBots = mergeStoredBots(snap.values)
+      const existingIdx = allBots.findIndex((b) => b.folder === folder)
+      const selfBotId = existingIdx >= 0 ? allBots[existingIdx].id : null
+      const nameConflict = allBots.find(
+        (b) => b.id !== selfBotId && typeof b?.name === 'string' && b.name.trim().toLowerCase() === targetName.toLowerCase()
+      )
+      if (nameConflict) {
+        throw new Error(
+          `Bot name "${targetName}" is already used by "${nameConflict.name}" (${nameConflict.folder}). Pass --name <unique-name> to choose a distinct name.`
+        )
+      }
+      if ((existingIdx >= 0 || Boolean(targetHomeStat)) && !flags.update) {
+        throw new Error(
+          `Target bot folder "${folder}" already exists. Pass --update to overwrite it, or pass --folder <new-folder> to create a separate instance.`
+        )
+      }
+      assertNoActivePluginApplyLock()
       await ensureOrcaStopped(paths, { stopOrcad: Boolean(flags['stop-orcad']) })
     }
     const result = applyBotTemplateToProfile(paths, resolvedTemplateDir, {
@@ -261,6 +328,7 @@ async function main() {
       targetAgent: flags.agent,
       includeMemorySeed,
       restoreAutomations: Boolean(flags['restore-automations']),
+      allowUpdate: Boolean(flags.update),
       dryRun: Boolean(flags['dry-run'])
     })
     printResult(result, flags.json)
@@ -327,6 +395,7 @@ async function main() {
           throw new Error(`Unknown settings category "${cat}" (allowed: ${ALL_SETTINGS_CATEGORIES.join(', ')})`)
         }
       }
+      assertNoActivePluginApplyLock()
       await ensureOrcaStopped(paths, { stopOrcad: Boolean(flags['stop-orcad']) })
     }
     const result = applySettingsBundleToProfile(paths, resolvedBundlePath, {

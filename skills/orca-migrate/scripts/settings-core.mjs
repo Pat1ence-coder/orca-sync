@@ -1,6 +1,11 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { backupProfileDatabase, nodeSqliteDriver, readProfileSnapshot } from './orca-store.mjs'
+import {
+  acquireProfileStateMaintenanceLock,
+  backupProfileDatabase,
+  nodeSqliteDriver,
+  readProfileSnapshot
+} from './orca-store.mjs'
 import { findHardcodedPathsInText, findSecretsInJson } from './template-core.mjs'
 
 export const SETTINGS_FORMAT_VERSION = 1
@@ -485,27 +490,36 @@ export function applySettingsBundleToProfile(paths, bundlePath, options = {}, dr
     }
   }
 
-  let backupPath = null
-  if (existsSync(paths.dbPath)) {
-    const { backupDir, backupDb } = backupProfileDatabase(paths.dbPath, paths.profileDir)
-    mkdirSync(backupDir, { recursive: true })
-    copyFileSync(paths.dbPath, backupDb)
-    for (const suffix of ['-wal', '-shm']) {
-      if (existsSync(`${paths.dbPath}${suffix}`)) {
-        copyFileSync(`${paths.dbPath}${suffix}`, `${backupDb}${suffix}`)
+  const accessLock =
+    paths.userDataPath && existsSync(paths.userDataPath)
+      ? acquireProfileStateMaintenanceLock(paths.userDataPath)
+      : null
+
+  try {
+    let backupPath = null
+    if (existsSync(paths.dbPath)) {
+      const { backupDir, backupDb } = backupProfileDatabase(paths.dbPath, paths.profileDir)
+      mkdirSync(backupDir, { recursive: true })
+      copyFileSync(paths.dbPath, backupDb)
+      for (const suffix of ['-wal', '-shm']) {
+        if (existsSync(`${paths.dbPath}${suffix}`)) {
+          copyFileSync(`${paths.dbPath}${suffix}`, `${backupDb}${suffix}`)
+        }
       }
+      backupPath = backupDb
     }
-    backupPath = backupDb
-  }
 
-  const { revision } = driver.writeDocuments(paths.dbPath, { settings: nextSettings })
+    const { revision } = driver.writeDocuments(paths.dbPath, { settings: nextSettings })
 
-  return {
-    dryRun: false,
-    changedKeys,
-    unchangedKeys,
-    skippedByCategory,
-    backupPath,
-    revision
+    return {
+      dryRun: false,
+      changedKeys,
+      unchangedKeys,
+      skippedByCategory,
+      backupPath,
+      revision
+    }
+  } finally {
+    accessLock?.release()
   }
 }

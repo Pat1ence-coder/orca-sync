@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
   copyFileSync,
@@ -15,7 +15,12 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
-import { backupProfileDatabase, nodeSqliteDriver, readProfileSnapshot } from './orca-store.mjs'
+import {
+  acquireProfileStateMaintenanceLock,
+  backupProfileDatabase,
+  nodeSqliteDriver,
+  readProfileSnapshot
+} from './orca-store.mjs'
 
 export const TEMPLATE_FORMAT_VERSION = 3
 export const EXPORT_DOMAINS = ['schemaVersion', 'bots', 'botsNewerAgents', 'botOrder', 'automations']
@@ -28,6 +33,39 @@ export const APPLY_DOMAINS = [
   'folderWorkspaces',
   'automations'
 ]
+
+// Matches Orca's installed BotSchema agent enum (`mS`) and permissionMode enum (`M$e`).
+export const VALID_BOT_AGENTS = new Set([
+  'claude',
+  'codex',
+  'antigravity',
+  'grok',
+  'opencode',
+  'omp',
+  'pi',
+  'cursor',
+  'hermes',
+  'copilot',
+  'opencode2',
+  'kimi',
+  'kiro',
+  'aug',
+  'goose',
+  'kilo',
+  'mimo-code',
+  'gemini',
+  'droid',
+  'qwen-code',
+  'cline',
+  'devin',
+  'codebuddy',
+  'dsh',
+  'qoder-cn'
+])
+const VALID_PERMISSION_MODES = new Set(['ask', 'accept-edits', 'auto', 'full-access'])
+const MAX_BOT_NAME_LENGTH = 64
+const CONTROL_CHAR_REGEX = /\p{Cc}/u
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 
 // Matches Orca's src/shared/bots/bot-older-build-support.ts: legacy 7 stay in `bots`, others in `botsNewerAgents`.
 const BOT_AGENTS_LEGACY_DOMAIN = new Set([
@@ -81,9 +119,10 @@ const HARDCODED_PATH_PATTERNS = [
 ]
 
 const MAX_BOT_FILE_BYTES = 2 * 1024 * 1024
-export const VALID_BOT_FOLDER = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+export const VALID_BOT_FOLDER = /^(?!(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$)[a-z0-9]+(?:-[a-z0-9]+)*$/
 export const VALID_VAR_KEY = /^[a-z][a-z0-9_]*$/
 const PLACEHOLDER_REGEX = /\{\{([a-z][a-z0-9_]*)\}\}/g
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true })
 const CLEARABLE_PORTABLE_BOT_FIELDS = ['launch', 'permissionMode', 'avatarColor', 'avatarOutfit', 'sidebarOrder']
 
 function lstatOrNull(p) {
@@ -118,6 +157,54 @@ function isAllowedTemplateRelPath(scope, relPath) {
     return normalized === 'MEMORY.md' || normalized.startsWith('memory/')
   }
   return false
+}
+
+export function validateBotName(name) {
+  if (typeof name !== 'string') {
+    return 'Bot name must be a string'
+  }
+  const trimmed = name.trim()
+  if (!trimmed) {
+    return 'Bot name must be a non-empty string'
+  }
+  if (trimmed.length > MAX_BOT_NAME_LENGTH) {
+    return `Bot name must be at most ${MAX_BOT_NAME_LENGTH} characters (got ${trimmed.length})`
+  }
+  if (CONTROL_CHAR_REGEX.test(trimmed)) {
+    return 'Bot name must not contain control characters'
+  }
+  return null
+}
+
+/** Validates avatar.png byte size (<= 2 MB) and PNG signature + IHDR dimensions. */
+export function validatePngAvatarBuffer(buf) {
+  if (!Buffer.isBuffer(buf) && !(buf instanceof Uint8Array)) {
+    return { ok: false, reason: 'Avatar must be binary bytes' }
+  }
+  if (buf.byteLength > MAX_BOT_FILE_BYTES) {
+    return { ok: false, reason: 'avatar.png exceeds 2 MB limit' }
+  }
+  if (buf.byteLength < 24) {
+    return { ok: false, reason: 'avatar.png is not a valid PNG image' }
+  }
+  for (let i = 0; i < PNG_SIGNATURE.length; i++) {
+    if (buf[i] !== PNG_SIGNATURE[i]) {
+      return { ok: false, reason: 'avatar.png is not a valid PNG image' }
+    }
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  const ihdrLen = view.getUint32(8, false)
+  const isIhdr =
+    buf[12] === 0x49 && buf[13] === 0x48 && buf[14] === 0x44 && buf[15] === 0x52
+  if (ihdrLen !== 13 || !isIhdr) {
+    return { ok: false, reason: 'avatar.png is missing a valid PNG IHDR header' }
+  }
+  const width = view.getUint32(16, false)
+  const height = view.getUint32(20, false)
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
+    return { ok: false, reason: 'avatar.png has invalid PNG dimensions' }
+  }
+  return { ok: true, width, height }
 }
 
 export function assertValidTargetBotHome(targetHome) {
@@ -662,8 +749,18 @@ export function exportBotTemplate(paths, botFolder, templateDir, options = {}, d
   let hasAvatarFile = false
   const avatarStat = lstatOrNull(avatarPath)
   if (avatarStat && !avatarStat.isSymbolicLink() && avatarStat.isFile()) {
-    copyFileSync(avatarPath, join(templateDir, 'avatar.png'))
-    hasAvatarFile = true
+    if (avatarStat.size > MAX_BOT_FILE_BYTES) {
+      skippedFiles.push({ file: 'avatar.png', reason: 'File exceeds 2 MB limit' })
+    } else {
+      const avatarBuf = readFileSync(avatarPath)
+      const avatarCheck = validatePngAvatarBuffer(avatarBuf)
+      if (!avatarCheck.ok) {
+        skippedFiles.push({ file: 'avatar.png', reason: avatarCheck.reason })
+      } else {
+        writeFileSync(join(templateDir, 'avatar.png'), avatarBuf)
+        hasAvatarFile = true
+      }
+    }
   }
 
   const templateJson = {
@@ -765,8 +862,27 @@ export function validateBotTemplate(templateDir, options = {}) {
   if (typeof defaultFolder !== 'string' || !VALID_BOT_FOLDER.test(defaultFolder)) {
     errors.push(`Invalid bot.defaultFolder "${defaultFolder}"`)
   }
-  if (typeof template?.bot?.name !== 'string' || !template.bot.name.trim()) {
-    errors.push('template.bot.name must be a non-empty string')
+  const nameErr = validateBotName(template?.bot?.name)
+  if (nameErr) {
+    errors.push(`template.bot.name: ${nameErr}`)
+  }
+  const templateAgent = template?.bot?.agent ?? 'claude'
+  if (typeof templateAgent !== 'string' || !VALID_BOT_AGENTS.has(templateAgent)) {
+    errors.push(`Invalid bot.agent "${template?.bot?.agent}" (not a supported Orca agent)`)
+  }
+  if (
+    template?.bot?.sidebarOrder !== undefined &&
+    (typeof template.bot.sidebarOrder !== 'number' ||
+      !Number.isSafeInteger(template.bot.sidebarOrder) ||
+      template.bot.sidebarOrder < 0)
+  ) {
+    errors.push(`Invalid bot.sidebarOrder "${template.bot.sidebarOrder}" (must be a non-negative integer)`)
+  }
+  if (
+    template?.bot?.permissionMode !== undefined &&
+    (typeof template.bot.permissionMode !== 'string' || !VALID_PERMISSION_MODES.has(template.bot.permissionMode))
+  ) {
+    errors.push(`Invalid bot.permissionMode "${template.bot.permissionMode}"`)
   }
 
   const templateJsonSecret = findSecretsInJson(template)
@@ -822,8 +938,20 @@ export function validateBotTemplate(templateDir, options = {}) {
   }
 
   const avatarPath = join(templateDir, 'avatar.png')
-  if (lstatOrNull(avatarPath)?.isSymbolicLink()) {
+  const avatarStat = lstatOrNull(avatarPath)
+  if (avatarStat?.isSymbolicLink()) {
     errors.push('avatar.png must not be a symlink')
+  } else if (avatarStat && !avatarStat.isFile()) {
+    errors.push('avatar.png must be a regular file')
+  } else if (avatarStat?.isFile()) {
+    if (avatarStat.size > MAX_BOT_FILE_BYTES) {
+      errors.push('avatar.png exceeds 2 MB limit')
+    } else {
+      const avatarCheck = validatePngAvatarBuffer(readFileSync(avatarPath))
+      if (!avatarCheck.ok) {
+        errors.push(avatarCheck.reason)
+      }
+    }
   }
 
   const dirsToScan = []
@@ -987,6 +1115,8 @@ function generatedBotHomeFiles(bot) {
     process.platform === 'win32'
       ? "write an apostrophe as `''` in PowerShell or `'\\''` in Bash; cmd.exe has no single quotes, so use double quotes there"
       : "write an apostrophe as `'\\''`"
+  // Matches Orca's installed pNS() manifest output so avatar revision/epoch stays readable by ymi()/Smi().
+  const clearedAvatarFallback = bot.avatarRevision ? null : undefined
 
   return [
     {
@@ -1014,7 +1144,15 @@ function generatedBotHomeFiles(bot) {
             name: bot.name,
             agent: bot.agent,
             avatar: bot.avatar ?? null,
-            members: Array.isArray(bot.members) ? bot.members : []
+            avatarColor: bot.avatarColor ?? clearedAvatarFallback,
+            avatarOutfit: bot.avatarOutfit ?? clearedAvatarFallback,
+            generatedOverMascot: bot.generatedOverMascot,
+            avatarRevisionEpoch: bot.avatarRevisionEpoch,
+            ...(bot.avatarRevision ? { avatarRevision: bot.avatarRevision } : {}),
+            members: Array.isArray(bot.members) ? bot.members : [],
+            ...(Array.isArray(bot.skillProjects) && bot.skillProjects.length > 0
+              ? { skillProjects: bot.skillProjects }
+              : {})
           },
           null,
           2
@@ -1077,10 +1215,20 @@ function copyTreeRendered(srcRoot, dstRoot, resolvedVars, declaredKeys, allowedS
     mkdirSync(dirname(dstPath), { recursive: true })
     const srcMode = statSync(item.fullPath).mode & 0o777
     const buf = readFileSync(item.fullPath)
-    if (isProbablyUtf8Text(buf) && declaredKeys.size > 0) {
-      const rendered = renderTemplateText(buf.toString('utf8'), resolvedVars, declaredKeys)
-      writeFileSync(dstPath, rendered, 'utf8')
-    } else {
+    let wroteRendered = false
+    if (declaredKeys.size > 0 && isProbablyUtf8Text(buf)) {
+      try {
+        const text = UTF8_FATAL_DECODER.decode(buf)
+        const rendered = renderTemplateText(text, resolvedVars, declaredKeys)
+        if (rendered !== text) {
+          writeFileSync(dstPath, rendered, 'utf8')
+          wroteRendered = true
+        }
+      } catch {
+        // Invalid UTF-8 bytes: preserve original bytes verbatim.
+      }
+    }
+    if (!wroteRendered) {
       writeFileSync(dstPath, buf)
     }
     if (process.platform !== 'win32' && (srcMode & 0o111)) {
@@ -1166,6 +1314,7 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
     targetAgent: requestedAgent,
     includeMemorySeed = false,
     restoreAutomations = false,
+    allowUpdate = false,
     dryRun = false
   } = options
 
@@ -1180,8 +1329,17 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
   if (!VALID_BOT_FOLDER.test(folder)) {
     throw new Error(`Invalid target bot folder "${folder}" (must match ${VALID_BOT_FOLDER})`)
   }
-  const name = requestedName?.trim() || portableBot.name
-  const agent = requestedAgent?.trim() || portableBot.agent || 'claude'
+  const rawName = requestedName !== undefined ? requestedName : portableBot.name
+  const nameErr = validateBotName(rawName)
+  if (nameErr) {
+    throw new Error(`Invalid target bot name: ${nameErr}`)
+  }
+  const name = rawName.trim()
+  const agent = requestedAgent !== undefined ? String(requestedAgent).trim() : portableBot.agent || 'claude'
+  if (!VALID_BOT_AGENTS.has(agent)) {
+    throw new Error(`Invalid target agent "${agent}" (not a supported Orca agent)`)
+  }
+  const agentExplicitlyOverridden = Boolean(requestedAgent !== undefined && String(requestedAgent).trim())
   const declaredKeys = new Set(validation.declaredKeys)
   const resolvedVars = validation.resolvedVars
 
@@ -1190,6 +1348,24 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
   const existingIdx = allBots.findIndex((b) => b.folder === folder)
   const targetHome = join(paths.botsRoot, folder)
   const targetHomeStat = assertValidTargetBotHome(targetHome)
+  const targetExists = existingIdx >= 0 || Boolean(targetHomeStat)
+
+  const normalizedName = name.toLowerCase()
+  const selfBotId = existingIdx >= 0 ? allBots[existingIdx].id : null
+  const nameConflict = allBots.find(
+    (b) => b.id !== selfBotId && typeof b?.name === 'string' && b.name.trim().toLowerCase() === normalizedName
+  )
+  if (nameConflict) {
+    throw new Error(
+      `Bot name "${name}" is already used by "${nameConflict.name}" (${nameConflict.folder}). Pass --name <unique-name> to choose a distinct name.`
+    )
+  }
+
+  if (targetExists && !allowUpdate && !dryRun) {
+    throw new Error(
+      `Target bot folder "${folder}" already exists. Pass --update (allowUpdate: true) to overwrite it, or pass --folder <new-folder> to create a separate instance.`
+    )
+  }
   const memSeedDir = join(templateDir, 'memory-seed')
   const willInjectMemory = Boolean(includeMemorySeed && isDirectoryPath(memSeedDir) && countTreeFiles(memSeedDir) > 0)
 
@@ -1231,51 +1407,64 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
     }
   }
 
-  let backupPath = null
-  if (existsSync(paths.dbPath)) {
-    const { backupDir, backupDb } = backupProfileDatabase(paths.dbPath, paths.profileDir)
-    mkdirSync(backupDir, { recursive: true })
-    copyFileSync(paths.dbPath, backupDb)
-    for (const suffix of ['-wal', '-shm']) {
-      if (existsSync(`${paths.dbPath}${suffix}`)) {
-        copyFileSync(`${paths.dbPath}${suffix}`, `${backupDb}${suffix}`)
-      }
-    }
-    backupPath = backupDb
-  }
-
-  const projectGroups = Array.isArray(snap.values.projectGroups) ? structuredClone(snap.values.projectGroups) : []
-  const folderWorkspaces = Array.isArray(snap.values.folderWorkspaces)
-    ? structuredClone(snap.values.folderWorkspaces)
-    : []
-  const automations = Array.isArray(snap.values.automations) ? structuredClone(snap.values.automations) : []
-
-  const now = Date.now()
-  const rollbackDir = mkdtempSync(join(tmpdir(), 'orca-bot-rollback-'))
-  const existedBefore = Boolean(targetHomeStat)
-  let restoredAutomations = 0
-  let targetMutated = false
+  const accessLock =
+    paths.userDataPath && existsSync(paths.userDataPath)
+      ? acquireProfileStateMaintenanceLock(paths.userDataPath)
+      : null
 
   try {
-    if (existedBefore) {
-      const savedCopy = join(rollbackDir, folder)
-      mkdirSync(savedCopy, { recursive: true })
-      copyTreeRawSafe(targetHome, savedCopy)
+    let backupPath = null
+    if (existsSync(paths.dbPath)) {
+      const { backupDir, backupDb } = backupProfileDatabase(paths.dbPath, paths.profileDir)
+      mkdirSync(backupDir, { recursive: true })
+      copyFileSync(paths.dbPath, backupDb)
+      for (const suffix of ['-wal', '-shm']) {
+        if (existsSync(`${paths.dbPath}${suffix}`)) {
+          copyFileSync(`${paths.dbPath}${suffix}`, `${backupDb}${suffix}`)
+        }
+      }
+      backupPath = backupDb
     }
 
+    const projectGroups = Array.isArray(snap.values.projectGroups) ? structuredClone(snap.values.projectGroups) : []
+    const folderWorkspaces = Array.isArray(snap.values.folderWorkspaces)
+      ? structuredClone(snap.values.folderWorkspaces)
+      : []
+    const automations = Array.isArray(snap.values.automations) ? structuredClone(snap.values.automations) : []
+
+    const now = Date.now()
+    const rollbackDir = mkdtempSync(join(tmpdir(), 'orca-bot-rollback-'))
+    const existedBefore = Boolean(targetHomeStat)
+    let restoredAutomations = 0
+    let targetMutated = false
+
+    try {
+      if (existedBefore) {
+        const savedCopy = join(rollbackDir, folder)
+        mkdirSync(savedCopy, { recursive: true })
+        copyTreeRawSafe(targetHome, savedCopy)
+      }
+
     mkdirSync(paths.botsRoot, { recursive: true })
+    // Matches Orca's jDn(): only match local Bots group without a remote connectionId.
     let botsGroup = projectGroups.find(
-      (g) => typeof g?.parentPath === 'string' && normalizePathForCompare(g.parentPath) === normalizePathForCompare(paths.botsRoot)
+      (g) =>
+        !g?.connectionId &&
+        typeof g?.parentPath === 'string' &&
+        normalizePathForCompare(g.parentPath) === normalizePathForCompare(paths.botsRoot)
     )
     if (!botsGroup) {
+      // Matches Orca's dto()/fQd() ProjectGroup schema.
       botsGroup = {
         id: randomUUID(),
         name: 'Bots',
         parentPath: paths.botsRoot,
-        parentHostId: 'local',
-        isHidden: true,
+        connectionId: null,
+        parentGroupId: null,
+        createdFrom: 'manual',
+        tabOrder: projectGroups.length,
         isCollapsed: false,
-        sortOrder: projectGroups.length,
+        color: null,
         createdAt: now,
         updatedAt: now
       }
@@ -1310,13 +1499,20 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
       writeFileSync(join(targetHome, 'MEMORY.md'), '# Memory\n', 'utf8')
     }
 
-    // Handle avatar.png safely.
+    // Handle avatar.png safely (validated PNG <= 2 MB; normalize upload:<sha256_16> when avatar file is provided).
     const srcAvatar = join(templateDir, 'avatar.png')
     const dstAvatar = join(targetHome, 'avatar.png')
     const srcAvatarStat = lstatOrNull(srcAvatar)
+    let uploadedAvatarTag = null
     if (template.hasAvatarFile && srcAvatarStat && !srcAvatarStat.isSymbolicLink() && srcAvatarStat.isFile()) {
+      const avatarBuf = readFileSync(srcAvatar)
+      const avatarCheck = validatePngAvatarBuffer(avatarBuf)
+      if (!avatarCheck.ok) {
+        throw new Error(`Invalid template avatar.png: ${avatarCheck.reason}`)
+      }
       assertNoSymlinkInTargetPath(targetHome, ['avatar.png'])
-      copyFileSync(srcAvatar, dstAvatar)
+      writeFileSync(dstAvatar, avatarBuf)
+      uploadedAvatarTag = `upload:${createHash('sha256').update(avatarBuf).digest('hex').slice(0, 16)}`
     } else if (!template.hasAvatarFile && lstatOrNull(dstAvatar)) {
       rmSync(dstAvatar, { force: true })
     }
@@ -1364,11 +1560,17 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
           updatedAt: now
         }
       }
+      const resolvedAvatar =
+        portableBot.avatar !== undefined ? portableBot.avatar : prev.avatar
+      const nextAvatar =
+        uploadedAvatarTag && (typeof resolvedAvatar !== 'string' || !resolvedAvatar.startsWith('upload:'))
+          ? uploadedAvatarTag
+          : resolvedAvatar
       savedBot = {
         ...prev,
         name,
         agent,
-        avatar: portableBot.avatar !== undefined ? portableBot.avatar : prev.avatar,
+        avatar: nextAvatar,
         notifications: portableBot.notifications ?? prev.notifications,
         updatedAt: now
       }
@@ -1395,6 +1597,10 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
         createdAt: now,
         updatedAt: now
       })
+      const nextAvatar =
+        uploadedAvatarTag && (typeof portableBot.avatar !== 'string' || !portableBot.avatar.startsWith('upload:'))
+          ? uploadedAvatarTag
+          : (portableBot.avatar ?? null)
       // IMPORTANT: omit `firstRun` completely (Orca's BotSchema requires `z.literal(true).optional()`, rejecting `false`).
       savedBot = {
         id: botId,
@@ -1403,7 +1609,7 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
         folder,
         folderWorkspaceId,
         agent,
-        avatar: portableBot.avatar ?? null,
+        avatar: nextAvatar,
         ...(portableBot.avatarColor !== undefined ? { avatarColor: portableBot.avatarColor } : {}),
         ...(portableBot.avatarOutfit !== undefined ? { avatarOutfit: portableBot.avatarOutfit } : {}),
         ...(portableBot.launch !== undefined ? { launch: portableBot.launch } : {}),
@@ -1444,19 +1650,32 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
         if (alreadyExists) {
           continue
         }
+        const sourceScheduleAgent = item.agentId || portableBot.agent || 'claude'
+        const scheduleAgentId = agentExplicitlyOverridden ? savedBot.agent : sourceScheduleAgent
+        const dropIncompatibleLaunch = agentExplicitlyOverridden && savedBot.agent !== sourceScheduleAgent
+        let nextLaunchSetup = item.launchSetup
+        if (dropIncompatibleLaunch && nextLaunchSetup && typeof nextLaunchSetup === 'object' && !Array.isArray(nextLaunchSetup)) {
+          const cleaned = { ...nextLaunchSetup }
+          delete cleaned.launchPreferences
+          delete cleaned.extraAgentArgs
+          nextLaunchSetup = Object.keys(cleaned).length > 0 ? cleaned : undefined
+        }
         automations.push({
           id: randomUUID(),
           name: item.name,
           prompt: item.prompt,
           precheck: null,
-          agentId: item.agentId || savedBot.agent,
+          agentId: scheduleAgentId,
           ...(item.surface ? { surface: item.surface } : {}),
-          ...(item.launchPreferences !== undefined ? { launchPreferences: item.launchPreferences } : {}),
-          ...(item.launchSetup !== undefined ? { launchSetup: item.launchSetup } : {}),
-          ...(item.extraAgentArgs ? { extraAgentArgs: item.extraAgentArgs } : {}),
+          ...(!dropIncompatibleLaunch && item.launchPreferences !== undefined
+            ? { launchPreferences: item.launchPreferences }
+            : {}),
+          ...(nextLaunchSetup !== undefined ? { launchSetup: nextLaunchSetup } : {}),
+          ...(!dropIncompatibleLaunch && item.extraAgentArgs ? { extraAgentArgs: item.extraAgentArgs } : {}),
           runContext: null,
           sourceContext: null,
-          bot: { botId: savedBot.id },
+          // Matches Orca's createPausedSchedule / nEa / fPR runtime contract (runsIn: 'new', resultsTo: 'chat').
+          bot: { botId: savedBot.id, runsIn: 'new', resultsTo: 'chat' },
           projectId: '',
           executionTargetType: 'local',
           executionTargetId: 'local',
@@ -1518,8 +1737,11 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
       }
     }
     throw error
+    } finally {
+      rmSync(rollbackDir, { recursive: true, force: true })
+    }
   } finally {
-    rmSync(rollbackDir, { recursive: true, force: true })
+    accessLock?.release()
   }
 }
 

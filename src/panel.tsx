@@ -26,6 +26,7 @@ import type {
   SkippedFinding,
   SyncOverview
 } from './protocol'
+import { resolveTargetFolderState, syncTemplateVarsOnRescan } from './panel-state'
 
 const activeTab = atom('sync.tab', 'templates', { persist: 'plugin' })
 const overview = atom<SyncOverview | null>(null)
@@ -34,9 +35,11 @@ const banner = atom<{ level: 'info' | 'success' | 'warning' | 'danger'; message:
 
 // Template instantiation state
 const selectedSlug = atom<string>('')
+const lastSyncedTemplate = atom<BotTemplateSummary | null>(null)
 const varDrafts = atom<Record<string, string>>({})
 const targetFolderDraft = atom('')
 const targetNameDraft = atom('')
+const confirmOverwrite = atom(false)
 const includeMemorySeed = atom(false)
 const restoreAutomations = atom(true)
 const autoRestart = atom(true)
@@ -59,8 +62,10 @@ const localRepoPathDraft = atom('')
 
 function selectTemplate(tpl: BotTemplateSummary): void {
   set(selectedSlug, tpl.slug)
+  set(lastSyncedTemplate, tpl)
   set(targetFolderDraft, tpl.defaultFolder)
   set(targetNameDraft, tpl.name)
+  set(confirmOverwrite, false)
   set(includeMemorySeed, false)
   set(restoreAutomations, tpl.scheduleCount > 0)
   const nextVars: Record<string, string> = {}
@@ -74,7 +79,7 @@ function hydrateOverview(data: SyncOverview): void {
   set(overview, data)
   set(repoUrlDraft, data.repoUrl)
   set(branchDraft, data.branch || 'main')
-  set(localRepoPathDraft, data.localRepoPath)
+  set(localRepoPathDraft, data.localRepoPathSetting ?? '')
 
   if (!read(autoRestartInitialized)) {
     set(autoRestart, data.autoRestartOnApply && data.canAutoRestart)
@@ -88,8 +93,29 @@ function hydrateOverview(data: SyncOverview): void {
       selectTemplate(data.templates[0])
     } else {
       set(selectedSlug, '')
+      set(lastSyncedTemplate, null)
+      set(confirmOverwrite, false)
       set(varDrafts, {})
     }
+  } else {
+    const prevTpl = read(lastSyncedTemplate)
+    set(varDrafts, syncTemplateVarsOnRescan(prevTpl, matchedTpl, read(varDrafts)))
+    if (prevTpl && read(targetFolderDraft) === prevTpl.defaultFolder && matchedTpl.defaultFolder !== prevTpl.defaultFolder) {
+      set(targetFolderDraft, matchedTpl.defaultFolder)
+      set(confirmOverwrite, false)
+    }
+    if (prevTpl && read(targetNameDraft) === prevTpl.name) {
+      set(targetNameDraft, matchedTpl.name)
+    }
+    if (!matchedTpl.hasMemorySeed) {
+      set(includeMemorySeed, false)
+    }
+    if (matchedTpl.scheduleCount === 0) {
+      set(restoreAutomations, false)
+    } else if (prevTpl && prevTpl.scheduleCount === 0) {
+      set(restoreAutomations, true)
+    }
+    set(lastSyncedTemplate, matchedTpl)
   }
 
   const currentExportFolder = read(exportBotFolder)
@@ -126,7 +152,7 @@ async function loadOverview(announceScan = false): Promise<void> {
   }
 }
 
-async function runInstantiate(tpl: BotTemplateSummary): Promise<void> {
+async function runInstantiate(tpl: BotTemplateSummary, targetExists: boolean): Promise<void> {
   set(busy, true)
   set(banner, null)
   try {
@@ -135,6 +161,7 @@ async function runInstantiate(tpl: BotTemplateSummary): Promise<void> {
       vars: read(varDrafts),
       targetFolder: read(targetFolderDraft).trim() || undefined,
       targetName: read(targetNameDraft).trim() || undefined,
+      allowUpdate: targetExists ? read(confirmOverwrite) : false,
       includeMemorySeed: tpl.hasMemorySeed && read(includeMemorySeed),
       restoreAutomations: tpl.scheduleCount > 0 && read(restoreAutomations),
       autoRestart: read(autoRestart)
@@ -218,6 +245,12 @@ function TemplatesTab({ data }: { data: SyncOverview }) {
   const currentSlug = read(selectedSlug)
   const currentVars = read(varDrafts)
   const selectedTpl = data.templates.find((t) => t.slug === currentSlug) ?? null
+  const folderState = selectedTpl
+    ? resolveTargetFolderState(read(targetFolderDraft), selectedTpl.defaultFolder, data.localBots)
+    : null
+  const targetExists = folderState?.existsLocally ?? false
+  const effectiveTargetFolder = folderState?.effectiveFolder ?? ''
+  const willAutoRestart = read(autoRestart) && data.canAutoRestart
 
   return (
     <Stack gap="md">
@@ -248,11 +281,11 @@ function TemplatesTab({ data }: { data: SyncOverview }) {
         </Box>
       ) : (
         <Stack gap="sm">
-          {data.templates.map((tpl) => {
+          {data.templates.map((tpl, idx) => {
             const isSelected = tpl.slug === currentSlug
             return (
               <Box
-                key={tpl.slug}
+                key={`tpl-${idx}-${tpl.slug}`}
                 gap="xs"
                 padding="sm"
                 border={isSelected ? 'accent' : !tpl.valid ? 'danger' : true}
@@ -297,16 +330,18 @@ function TemplatesTab({ data }: { data: SyncOverview }) {
       {selectedTpl ? (
         <Box gap="sm" padding="sm" border="accent" radius="md" background="card">
           <Row justify="between">
-            <Heading level={3}>从模板创建：{selectedTpl.name}</Heading>
-            <Badge tone={selectedTpl.existsLocally ? 'warning' : 'success'}>
-              {selectedTpl.existsLocally ? '默认目录已存在' : '新 Bot'}
+            <Heading level={3}>
+              {targetExists ? `覆盖更新：${selectedTpl.name}` : `从模板创建：${selectedTpl.name}`}
+            </Heading>
+            <Badge tone={targetExists ? 'warning' : 'success'}>
+              {targetExists ? '目标目录已存在（将覆盖）' : '新 Bot'}
             </Badge>
           </Row>
 
           {selectedTpl.errors.length > 0 ? (
             <Box gap="xs" padding="sm" border="danger" radius="md" background="danger">
-              {selectedTpl.errors.map((err) => (
-                <Text key={err} size="xs">
+              {selectedTpl.errors.map((err, idx) => (
+                <Text key={`err-${idx}`} size="xs">
                   {err}
                 </Text>
               ))}
@@ -315,8 +350,8 @@ function TemplatesTab({ data }: { data: SyncOverview }) {
 
           {selectedTpl.warnings.length > 0 ? (
             <Box gap="xs" padding="sm" border="warning" radius="md" background="warning">
-              {selectedTpl.warnings.map((warn) => (
-                <Text key={warn} size="xs">
+              {selectedTpl.warnings.map((warn, idx) => (
+                <Text key={`warn-${idx}`} size="xs">
                   {warn}
                 </Text>
               ))}
@@ -333,8 +368,8 @@ function TemplatesTab({ data }: { data: SyncOverview }) {
                   CLI：{selectedTpl.requirements.clis.join(', ')}
                 </Text>
               ) : null}
-              {selectedTpl.requirements.notes.map((note) => (
-                <Text key={note} muted size="xs">
+              {selectedTpl.requirements.notes.map((note, idx) => (
+                <Text key={`note-${idx}`} muted size="xs">
                   • {note}
                 </Text>
               ))}
@@ -355,7 +390,10 @@ function TemplatesTab({ data }: { data: SyncOverview }) {
               label="Target Folder"
               labelHidden
               value={read(targetFolderDraft)}
-              onChange={(v) => set(targetFolderDraft, v)}
+              onChange={(v) => {
+                set(targetFolderDraft, v)
+                set(confirmOverwrite, false)
+              }}
             />
           </Field>
 
@@ -364,9 +402,9 @@ function TemplatesTab({ data }: { data: SyncOverview }) {
               <Text weight="semibold" size="sm">
                 模板变量
               </Text>
-              {selectedTpl.variables.map((v) => (
+              {selectedTpl.variables.map((v, idx) => (
                 <Field
-                  key={v.key}
+                  key={`var-${idx}-${v.key}`}
                   label={v.key}
                   required={v.required !== false}
                   description={v.description || (v.example ? `示例：${v.example}` : undefined)}
@@ -411,18 +449,30 @@ function TemplatesTab({ data }: { data: SyncOverview }) {
             </Text>
           )}
 
+          {targetExists ? (
+            <Switch
+              label={`确认覆盖已有目录「${effectiveTargetFolder}」（将替换 SOUL.md 与 skills/）`}
+              checked={read(confirmOverwrite)}
+              onChange={(v) => set(confirmOverwrite, v)}
+            />
+          ) : null}
+
           <Row justify="end">
             <Button
               variant="solid"
-              tone="accent"
-              disabled={isBusy || !selectedTpl.valid}
-              onPress={() => void runInstantiate(selectedTpl)}
+              tone={targetExists ? 'warning' : 'accent'}
+              disabled={isBusy || !selectedTpl.valid || (targetExists && !read(confirmOverwrite))}
+              onPress={() => void runInstantiate(selectedTpl, targetExists)}
             >
               {isBusy
                 ? '准备中…'
-                : read(autoRestart) && data.canAutoRestart
-                  ? '从模板创建 Bot 并重启 Orca'
-                  : '准备离线创建（待手动退出）'}
+                : targetExists
+                  ? willAutoRestart
+                    ? '覆盖更新 Bot 并重启 Orca'
+                    : '准备离线覆盖更新（待手动退出）'
+                  : willAutoRestart
+                    ? '从模板创建 Bot 并重启 Orca'
+                    : '准备离线创建（待手动退出）'}
             </Button>
           </Row>
         </Box>
@@ -452,11 +502,11 @@ function ExportTab({ data }: { data: SyncOverview }) {
             当前 Profile 还没有创建 Bot。
           </Text>
         ) : (
-          data.localBots.map((bot) => {
+          data.localBots.map((bot, idx) => {
             const isPicked = bot.folder === pickedFolder
             return (
               <Box
-                key={bot.folder}
+                key={`bot-${idx}-${bot.folder}`}
                 gap="xs"
                 padding="sm"
                 border={isPicked ? 'accent' : true}
@@ -532,8 +582,8 @@ function ExportTab({ data }: { data: SyncOverview }) {
           <Text weight="semibold" tone="warning">
             已自动跳过 {skipped.length} 个敏感/受限项：
           </Text>
-          {skipped.map((item) => (
-            <Text key={`${item.file}:${item.reason}`} size="xs">
+          {skipped.map((item, idx) => (
+            <Text key={`skip-${idx}`} size="xs">
               {item.file} — {item.reason}
             </Text>
           ))}
@@ -545,8 +595,8 @@ function ExportTab({ data }: { data: SyncOverview }) {
           <Text weight="semibold" tone="warning">
             检测到 {pathsFound.length} 处硬编码绝对路径（建议运行 orca-migrate Agent Skill 参数化为 {'{{var}}'}）：
           </Text>
-          {pathsFound.slice(0, 8).map((item) => (
-            <Text key={`${item.file}:${item.line}:${item.match}`} size="xs">
+          {pathsFound.slice(0, 8).map((item, idx) => (
+            <Text key={`path-${idx}`} size="xs">
               {item.file}:{item.line} — {item.match}
             </Text>
           ))}

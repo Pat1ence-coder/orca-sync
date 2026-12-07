@@ -1,8 +1,14 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isPidAlive } from '../skills/orca-migrate/scripts/orca-store.mjs'
+import {
+  detectRunningOrca,
+  isPidAlive,
+  releaseApplyLockOwned,
+  updateApplyLockOwned,
+  verifyProcessIdentityForSignal
+} from '../skills/orca-migrate/scripts/orca-store.mjs'
 import { applyBotTemplateToProfile } from '../skills/orca-migrate/scripts/template-core.mjs'
 
 const DEFAULT_AUTO_QUIT_TIMEOUT_MS = 60_000
@@ -39,14 +45,24 @@ export function resolveRelaunchTarget(execPath, env = process.env, plat = proces
   return { command: execPath, args: [] }
 }
 
-function requestGracefulQuit(pid, plat = process.platform) {
+function requestGracefulQuit(pid, plat = process.platform, identity = null) {
   if (!isPidAlive(pid)) {
     return
+  }
+  const identityCheck = verifyProcessIdentityForSignal(pid, { kind: 'desktop', identity })
+  if (!identityCheck.ok) {
+    throw new Error(`Refusing to send quit signal to PID ${pid}: ${identityCheck.reason}`)
   }
   if (plat === 'win32') {
     execFileSync('taskkill', ['/PID', String(pid)], { stdio: 'ignore', windowsHide: true })
   } else {
-    process.kill(pid, 'SIGTERM')
+    try {
+      process.kill(pid, 'SIGTERM')
+    } catch (error) {
+      if (error?.code !== 'ESRCH') {
+        throw error
+      }
+    }
   }
 }
 
@@ -62,13 +78,25 @@ function relaunchOrca(relaunch) {
     windowsHide: true,
     env: cleanEnv
   })
+  child.on('error', (error) => {
+    console.error(`[orca-bot-templates] Failed to relaunch Orca via ${relaunch.command}: ${error.message}`)
+  })
   child.unref()
   console.log(`[orca-bot-templates] Relaunched Orca via ${relaunch.command}`)
 }
 
-function writeReceipt(receiptPath, receipt) {
-  mkdirSync(dirname(receiptPath), { recursive: true })
-  writeFileSync(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8')
+function safeWriteReceipt(receiptPath, receipt) {
+  if (!receiptPath) {
+    return
+  }
+  try {
+    mkdirSync(dirname(receiptPath), { recursive: true })
+    writeFileSync(receiptPath, JSON.stringify(receipt, null, 2) + '\n', 'utf8')
+  } catch (error) {
+    console.error(
+      `[orca-bot-templates] Failed to write receipt ${receiptPath}: ${error instanceof Error ? error.message : String(error)}`
+    )
+  }
 }
 
 export async function runOfflineApply(planPath, options = {}) {
@@ -77,6 +105,10 @@ export async function runOfflineApply(planPath, options = {}) {
   const settleMs = options.settleMs ?? POST_EXIT_SETTLE_MS
   let didQuit = false
 
+  if (plan.lockPath && plan.lockToken) {
+    updateApplyLockOwned(plan.lockPath, plan.lockToken, { pid: process.pid, stage: 'running' })
+  }
+
   try {
     if (plan.initialDelayMs > 0) {
       await sleep(plan.initialDelayMs)
@@ -84,11 +116,7 @@ export async function runOfflineApply(planPath, options = {}) {
 
     if (plan.autoQuit && plan.orcaPid) {
       console.log(`[orca-bot-templates] Requesting graceful quit for Orca PID ${plan.orcaPid}`)
-      try {
-        requestGracefulQuit(plan.orcaPid, plan.platform)
-      } catch (error) {
-        console.warn(`[orca-bot-templates] Quit signal note: ${error.message}`)
-      }
+      requestGracefulQuit(plan.orcaPid, plan.platform, plan.orcaIdentity ?? null)
     }
 
     if (plan.orcaPid) {
@@ -107,6 +135,16 @@ export async function runOfflineApply(planPath, options = {}) {
       }
     }
 
+    // Re-check live Orca / orcad / restart / participant state right before touching the DB.
+    if (plan.paths?.userDataPath) {
+      const running = detectRunningOrca(plan.paths.userDataPath)
+      if (running.running) {
+        throw new Error(
+          `Orca is still running (${running.kind}${running.pid ? ` PID ${running.pid}` : ''}, ${running.source}); database was left untouched.`
+        )
+      }
+    }
+
     console.log(`[orca-bot-templates] Instantiating template ${plan.templateDir} into ${plan.paths.dbPath}`)
     const result = applyBotTemplateToProfile(
       plan.paths,
@@ -116,6 +154,7 @@ export async function runOfflineApply(planPath, options = {}) {
         targetFolder: plan.targetFolder,
         targetName: plan.targetName,
         targetAgent: plan.targetAgent,
+        allowUpdate: Boolean(plan.allowUpdate),
         includeMemorySeed: Boolean(plan.includeMemorySeed),
         restoreAutomations: Boolean(plan.restoreAutomations)
       },
@@ -139,11 +178,15 @@ export async function runOfflineApply(planPath, options = {}) {
       injectedMemorySeed: result.injectedMemorySeed,
       restoredAutomations: result.restoredAutomations
     }
-    writeReceipt(plan.receiptPath, receipt)
+    safeWriteReceipt(plan.receiptPath, receipt)
     console.log(`[orca-bot-templates] ${receipt.message}${result.backupPath ? ` Backup: ${result.backupPath}` : ''}`)
 
     if (plan.autoRelaunch && plan.relaunch?.command) {
-      relaunchOrca(plan.relaunch)
+      try {
+        relaunchOrca(plan.relaunch)
+      } catch (relaunchError) {
+        console.error(`[orca-bot-templates] Failed to relaunch Orca: ${relaunchError.message}`)
+      }
     }
     return receipt
   } catch (error) {
@@ -152,9 +195,7 @@ export async function runOfflineApply(planPath, options = {}) {
       timestamp: new Date().toISOString(),
       message: error instanceof Error ? error.message : String(error)
     }
-    if (plan.receiptPath) {
-      writeReceipt(plan.receiptPath, receipt)
-    }
+    safeWriteReceipt(plan.receiptPath, receipt)
     console.error(`[orca-bot-templates] Offline apply failed: ${receipt.message}`)
     // Relaunch Orca if we already quit it so the user immediately sees the error receipt in the panel.
     if (didQuit && plan.autoRelaunch && plan.relaunch?.command) {
@@ -171,11 +212,11 @@ export async function runOfflineApply(planPath, options = {}) {
     } catch {
       // Best-effort cleanup of temp plan file.
     }
-    if (plan.lockPath && existsSync(plan.lockPath)) {
+    if (plan.lockPath) {
       try {
-        rmSync(plan.lockPath, { force: true })
+        releaseApplyLockOwned(plan.lockPath, { token: plan.lockToken ?? null, pid: process.pid })
       } catch {
-        // Best-effort cleanup of lock file.
+        // Best-effort cleanup of own lock file.
       }
     }
   }
