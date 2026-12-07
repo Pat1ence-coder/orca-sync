@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,6 +11,7 @@ import {
   checkActiveApplyLock,
   detectRunningOrca,
   hashPayload,
+  isExpectedOrcaArgv,
   isPidAlive,
   nodeSqliteDriver,
   releaseApplyLockOwned,
@@ -18,7 +19,9 @@ import {
   resolveOrcaHostTarget,
   resolveOrcaPaths,
   resolveOrcaUserDataPath,
-  verifyProcessIdentityForSignal
+  updateApplyLockOwned,
+  verifyProcessIdentityForSignal,
+  withApplyLockOpMutex
 } from '../skills/orca-migrate/scripts/orca-store.mjs'
 import {
   applySettingsBundleToProfile,
@@ -3299,6 +3302,753 @@ try {
       assert.ok(content.includes('--update'), `${relDoc} must document --update`)
     }
     console.log('✓ Test 25 passed: F9 panel orphaned disk folder overwrite & --update documentation sync')
+  }
+
+  // 26. Regression (R1): non-Linux platforms fail closed as unverified & refuse exit signals
+  if (HAS_NODE_SQLITE) {
+    const r1Host = makeFakeHost(join(work, 'r1-host'))
+    const r1SyncHome = join(work, 'r1-sync-home')
+    const r1Repo = join(work, 'r1-repo')
+    const r1Tpl = join(r1Repo, 'bots', 'r1-bot')
+    mkdirSync(r1SyncHome, { recursive: true })
+    mkdirSync(join(r1Tpl, 'files'), { recursive: true })
+    writeFileSync(join(r1Tpl, 'files', 'SOUL.md'), '# R1\n', 'utf8')
+    writeFileSync(
+      join(r1Tpl, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'r1-bot',
+        description: 'R1 non-Linux identity test',
+        bot: { name: 'R1 Bot', defaultFolder: 'r1-bot', agent: 'claude', avatar: null },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+
+    const r1Desktop = spawnFakeOrcaDesktop(work)
+    const r1Orcad = spawnFakeOrcad(work)
+    try {
+      writeFileSync(
+        join(r1Host.userDataPath, 'orca-runtime.json'),
+        JSON.stringify({ ...r1Desktop.runtimeRecord, platform: 'darwin' }),
+        'utf8'
+      )
+
+      for (const nonLinuxPlat of ['darwin', 'win32']) {
+        const desktopSig = verifyProcessIdentityForSignal(r1Desktop.proc.pid, {
+          kind: 'desktop',
+          identity: { ...r1Desktop.runtimeRecord, platform: nonLinuxPlat },
+          platform: nonLinuxPlat
+        })
+        assert.equal(desktopSig.ok, false, `${nonLinuxPlat} must NOT treat live desktop PID as verified`)
+        assert.equal(desktopSig.verified, false)
+        assert.equal(desktopSig.unverified, true)
+
+        const orcadSig = verifyProcessIdentityForSignal(r1Orcad.proc.pid, {
+          kind: 'orcad',
+          identity: { ...r1Orcad.lockRecord, platform: nonLinuxPlat },
+          platform: nonLinuxPlat
+        })
+        assert.equal(orcadSig.ok, false, `${nonLinuxPlat} must NOT treat live orcad PID as verified`)
+        assert.equal(orcadSig.verified, false)
+        assert.equal(orcadSig.unverified, true)
+
+        const target = resolveOrcaHostTarget(r1Host.userDataPath, r1Desktop.proc.pid, { platform: nonLinuxPlat })
+        assert.equal(target.verified, false, `${nonLinuxPlat} resolveOrcaHostTarget must return verified:false`)
+        assert.equal(target.unverified, true)
+        assert.equal(target.pid, null)
+        assert.equal(target.identity, null)
+
+        // Worker with autoRestart:true on simulated non-Linux platform must refuse to arm autoQuit and release lock
+        const r1WorkerScript = `
+          import activate from ${JSON.stringify(join(ROOT_DIR, 'worker', 'main.mjs'))};
+          const handlers = new Map();
+          await activate({
+            settings: {
+              async get(k) { return k === 'localRepoPath' ? ${JSON.stringify(r1Repo)} : k === 'autoRestartOnApply' ? true : 'main'; },
+              async set() {}
+            },
+            host: { has: () => false, async call() {} },
+            panels: { handle(n, f) { handlers.set(n, f); }, post() {} },
+            commands: { register() {} }
+          }, { platform: ${JSON.stringify(nonLinuxPlat)} });
+          try {
+            await handlers.get('sync.instantiateTemplate')({
+              slug: 'r1-bot', vars: {}, includeMemorySeed: false, restoreAutomations: false, autoRestart: true
+            });
+            console.log(JSON.stringify({ rejected: false }));
+          } catch (e) {
+            console.log(JSON.stringify({ rejected: true, message: e instanceof Error ? e.message : String(e) }));
+          }
+        `
+        const workerOut = JSON.parse(
+          execFileSync(process.execPath, ['--input-type=module', '-e', r1WorkerScript], {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              ORCA_APP_EXECUTABLE: '/usr/bin/orca-fake-app',
+              ORCA_SYNC_HOME: r1SyncHome,
+              ORCA_USER_DATA_PATH: r1Host.userDataPath
+            }
+          }).trim()
+        )
+        assert.equal(workerOut.rejected, true, `worker on ${nonLinuxPlat} must refuse autoRestart`)
+        assert.match(workerOut.message, /主进程身份|拒绝/)
+        assert.equal(existsSync(join(r1SyncHome, 'apply.lock')), false, `worker on ${nonLinuxPlat} must release apply.lock on rejection`)
+
+        // offline-apply with autoQuit:true on simulated non-Linux platform must refuse without signaling
+        const r1LockPath = join(work, `r1-${nonLinuxPlat}.lock`)
+        const r1Lock = acquireApplyLockAtomic(r1LockPath)
+        const r1PlanPath = join(work, `r1-${nonLinuxPlat}-plan.json`)
+        writeFileSync(
+          r1PlanPath,
+          JSON.stringify({
+            orcaPid: r1Desktop.proc.pid,
+            orcaIdentity: { ...r1Desktop.runtimeRecord, platform: nonLinuxPlat },
+            platform: nonLinuxPlat,
+            relaunch: null,
+            initialDelayMs: 0,
+            autoQuit: true,
+            autoRelaunch: false,
+            lockPath: r1LockPath,
+            lockToken: r1Lock.token,
+            paths: r1Host,
+            templateDir: r1Tpl,
+            vars: {},
+            receiptPath: join(work, `r1-${nonLinuxPlat}-receipt.json`)
+          }),
+          'utf8'
+        )
+        await assert.rejects(
+          () => runOfflineApply(r1PlanPath, { driver: activeDriver, settleMs: 0, platform: nonLinuxPlat }),
+          /Refusing to send quit signal|unsupported on platform/i
+        )
+        assert.equal(r1Desktop.exited, false, `offline-apply on ${nonLinuxPlat} must NOT send exit signal`)
+        assert.equal(isPidAlive(r1Desktop.proc.pid), true)
+        assert.equal(existsSync(r1LockPath), false, 'offline-apply must release apply.lock after signal refusal')
+        assert.equal(listLocalBots(r1Host, activeDriver).length, 0)
+      }
+
+      // autoQuit:true with unverified null orcaPid must also refuse
+      const r1NullPlan = join(work, 'r1-null-pid-plan.json')
+      writeFileSync(
+        r1NullPlan,
+        JSON.stringify({
+          orcaPid: null,
+          platform: process.platform,
+          relaunch: null,
+          initialDelayMs: 0,
+          autoQuit: true,
+          autoRelaunch: false,
+          paths: r1Host,
+          templateDir: r1Tpl,
+          vars: {},
+          receiptPath: join(work, 'r1-null-pid-receipt.json')
+        }),
+        'utf8'
+      )
+      await assert.rejects(() => runOfflineApply(r1NullPlan, { driver: activeDriver, settleMs: 0 }), /not verified|Refusing auto-quit/i)
+    } finally {
+      for (const p of [r1Desktop, r1Orcad]) {
+        if (!p.exited) {
+          p.proc.kill('SIGTERM')
+          await p.exitPromise
+        }
+      }
+    }
+    console.log('✓ Test 26 passed: R1 non-Linux platforms fail closed as unverified & refuse exit signals')
+  }
+
+  // 27. Regression (R2): manual flow waits read-only when host identity cannot be verified
+  if (HAS_NODE_SQLITE) {
+    const r2Home = join(work, 'r2-home')
+    const r2SyncHome = join(r2Home, '.orca-profile-sync')
+    const r2Repo = join(r2Home, 'tpl-repo')
+    const r2Tpl = join(r2Repo, 'bots', 'r2-bot')
+    mkdirSync(r2SyncHome, { recursive: true })
+    mkdirSync(join(r2Tpl, 'files'), { recursive: true })
+    writeFileSync(join(r2Tpl, 'files', 'SOUL.md'), '# R2 Manual Wait\n', 'utf8')
+    writeFileSync(
+      join(r2Tpl, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'r2-bot',
+        description: 'R2 manual wait test',
+        bot: { name: 'R2 Bot', defaultFolder: 'r2-bot', agent: 'claude', avatar: null },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+
+    // (a) End-to-end worker manual flow with unverified running Orca (e.g. non-Linux or missing identity):
+    // helper must NOT signal Orca, must keep waiting past initialDelayMs (400ms), then succeed once Orca exits manually.
+    const r2Host1 = makeFakeHost(join(work, 'r2-host-1'))
+    const r2UnverifiedProc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    let r2UnverifiedExited = false
+    const r2UnverifiedExitPromise = new Promise((r) =>
+      r2UnverifiedProc.once('exit', () => {
+        r2UnverifiedExited = true
+        r()
+      })
+    )
+    writeFileSync(join(r2Host1.userDataPath, 'orca-runtime.json'), JSON.stringify({ pid: r2UnverifiedProc.pid }), 'utf8')
+    const r2Lock1 = join(r2SyncHome, 'apply.lock')
+    const r2Receipt1 = join(r2SyncHome, 'last-apply-result.json')
+    try {
+      const r2WorkerScript = `
+        import activate from ${JSON.stringify(join(ROOT_DIR, 'worker', 'main.mjs'))};
+        import { readFileSync } from 'node:fs';
+        const handlers = new Map();
+        await activate({
+          settings: {
+            async get(k) { return k === 'localRepoPath' ? ${JSON.stringify(r2Repo)} : k === 'autoRestartOnApply' ? false : 'main'; },
+            async set() {}
+          },
+          host: { has: () => false, async call() {} },
+          panels: { handle(n, f) { handlers.set(n, f); }, post() {} },
+          commands: { register() {} }
+        }, { platform: 'darwin' });
+        const res = await handlers.get('sync.instantiateTemplate')({
+          slug: 'r2-bot', vars: {}, includeMemorySeed: false, restoreAutomations: false, autoRestart: false
+        });
+        const plan = JSON.parse(readFileSync(res.planPath, 'utf8'));
+        console.log(JSON.stringify({
+          armed: res.armed,
+          message: res.message,
+          plan: {
+            orcaPid: plan.orcaPid,
+            autoQuit: plan.autoQuit,
+            autoRelaunch: plan.autoRelaunch,
+            waitForExit: plan.waitForExit,
+            waitTimeoutMs: plan.waitTimeoutMs
+          }
+        }));
+      `
+      const r2Out = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', r2WorkerScript], {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            HOME: r2Home,
+            ORCA_SYNC_HOME: r2SyncHome,
+            ORCA_USER_DATA_PATH: r2Host1.userDataPath
+          }
+        }).trim()
+      )
+      assert.equal(r2Out.armed, true)
+      assert.match(r2Out.message, /10 分钟/)
+      assert.match(r2Out.message, /手动退出/)
+      assert.equal(r2Out.plan.orcaPid, null)
+      assert.equal(r2Out.plan.autoQuit, false)
+      assert.equal(r2Out.plan.autoRelaunch, false)
+      assert.equal(r2Out.plan.waitForExit, true)
+      assert.equal(r2Out.plan.waitTimeoutMs, 10 * 60 * 1000)
+
+      // Wait past 400ms initialDelayMs: unverified Orca must NOT be signaled and helper must still be waiting (no error receipt)
+      await new Promise((r) => setTimeout(r, 850))
+      assert.equal(r2UnverifiedExited, false, 'manual wait must NOT signal unverified Orca')
+      assert.equal(isPidAlive(r2UnverifiedProc.pid), true)
+      assert.equal(existsSync(r2Lock1), true, 'waiting helper must still hold apply.lock while Orca is running')
+      assert.equal(existsSync(r2Receipt1), false, 'helper must NOT fail prematurely while waiting for manual exit')
+
+      // Simulate user manually quitting Orca
+      r2UnverifiedProc.kill('SIGTERM')
+      await r2UnverifiedExitPromise
+
+      const waitDone = Date.now() + 6000
+      while ((existsSync(r2Lock1) || !existsSync(r2Receipt1)) && Date.now() < waitDone) {
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      assert.equal(existsSync(r2Receipt1), true, 'helper should write success receipt after manual quit')
+      assert.equal(JSON.parse(readFileSync(r2Receipt1, 'utf8')).status, 'success')
+      assert.equal(existsSync(r2Lock1), false, 'helper must release apply.lock after completion')
+      assert.equal(listLocalBots(r2Host1, activeDriver)[0]?.folder, 'r2-bot')
+    } finally {
+      if (existsSync(r2Lock1)) {
+        try {
+          const lk = JSON.parse(readFileSync(r2Lock1, 'utf8'))
+          if (lk?.pid && lk.pid !== process.pid && isPidAlive(lk.pid)) {
+            process.kill(lk.pid, 'SIGTERM')
+          }
+        } catch {}
+      }
+      if (!r2UnverifiedExited) {
+        r2UnverifiedProc.kill('SIGTERM')
+        await r2UnverifiedExitPromise
+      }
+    }
+
+    // (b) Direct runOfflineApply: lock ownership lost during read-only manual wait aborts immediately without deleting foreign lock
+    const r2Host2 = makeFakeHost(join(work, 'r2-host-2'))
+    const r2StillRunning = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    const r2StillExited = new Promise((r) => r2StillRunning.once('exit', r))
+    writeFileSync(join(r2Host2.userDataPath, 'orca-runtime.json'), JSON.stringify({ pid: r2StillRunning.pid }), 'utf8')
+    try {
+      const r2Lock2Path = join(work, 'r2-stolen.lock')
+      const r2Lock2 = acquireApplyLockAtomic(r2Lock2Path)
+      const r2Plan2 = join(work, 'r2-stolen-plan.json')
+      writeFileSync(
+        r2Plan2,
+        JSON.stringify({
+          orcaPid: null,
+          platform: process.platform,
+          relaunch: null,
+          initialDelayMs: 0,
+          waitForExit: true,
+          waitTimeoutMs: 5000,
+          autoQuit: false,
+          autoRelaunch: false,
+          lockPath: r2Lock2Path,
+          lockToken: r2Lock2.token,
+          paths: r2Host2,
+          templateDir: r2Tpl,
+          vars: {},
+          receiptPath: join(work, 'r2-stolen-receipt.json')
+        }),
+        'utf8'
+      )
+      const waitPromise = runOfflineApply(r2Plan2, { driver: activeDriver, settleMs: 0, pollIntervalMs: 30 })
+      await new Promise((r) => setTimeout(r, 90))
+      writeFileSync(r2Lock2Path, JSON.stringify({ pid: process.pid, token: 'foreign-during-wait' }), 'utf8')
+      await assert.rejects(() => waitPromise, /Lost apply\.lock ownership while waiting for Orca to exit/i)
+      assert.equal(JSON.parse(readFileSync(r2Lock2Path, 'utf8')).token, 'foreign-during-wait')
+      assert.equal(isPidAlive(r2StillRunning.pid), true)
+      assert.equal(listLocalBots(r2Host2, activeDriver).length, 0)
+
+      // (c) Direct runOfflineApply: timeout while Orca stays running fails cleanly and releases own apply.lock
+      const r2Lock3Path = join(work, 'r2-timeout.lock')
+      const r2Lock3 = acquireApplyLockAtomic(r2Lock3Path)
+      const r2Plan3 = join(work, 'r2-timeout-plan.json')
+      writeFileSync(
+        r2Plan3,
+        JSON.stringify({
+          orcaPid: null,
+          platform: process.platform,
+          relaunch: null,
+          initialDelayMs: 0,
+          waitForExit: true,
+          waitTimeoutMs: 220,
+          autoQuit: false,
+          autoRelaunch: false,
+          lockPath: r2Lock3Path,
+          lockToken: r2Lock3.token,
+          paths: r2Host2,
+          templateDir: r2Tpl,
+          vars: {},
+          receiptPath: join(work, 'r2-timeout-receipt.json')
+        }),
+        'utf8'
+      )
+      await assert.rejects(
+        () => runOfflineApply(r2Plan3, { driver: activeDriver, settleMs: 0, pollIntervalMs: 30 }),
+        /Timed out waiting for Orca to exit/i
+      )
+      assert.equal(existsSync(r2Lock3Path), false, 'timed-out manual wait must release its own apply.lock')
+      assert.equal(isPidAlive(r2StillRunning.pid), true, 'timed-out manual wait must NOT signal Orca')
+      assert.equal(listLocalBots(r2Host2, activeDriver).length, 0)
+    } finally {
+      r2StillRunning.kill('SIGTERM')
+      await r2StillExited
+    }
+    console.log('✓ Test 27 passed: R2 manual flow polls read-only without signaling, checks lock, and releases on timeout')
+  }
+
+  // 28. Regression (R3): apply.lock .op mutex verifies live owner & generation (never steals paused live holder after 5s)
+  if (HAS_NODE_SQLITE) {
+    const r3Dir = join(work, 'r3-op-mutex')
+    mkdirSync(r3Dir, { recursive: true })
+    const r3LockPath = join(r3Dir, 'apply.lock')
+    const r3OpDir = `${r3LockPath}.op`
+
+    // (a) Alive holder paused with SIGSTOP across the >5s mark must NOT be stolen; after SIGCONT it completes cleanly
+    const heldLock = acquireApplyLockAtomic(r3LockPath, { stage: 'initial' })
+    const stopFlagPath = join(r3Dir, 'release-holder.flag')
+    const holderScript = `
+      import { existsSync, writeFileSync } from 'node:fs';
+      import { withApplyLockOpMutex } from ${JSON.stringify(join(ROOT_DIR, 'skills', 'orca-migrate', 'scripts', 'orca-store.mjs'))};
+      const lockPath = process.argv[1];
+      const flagPath = process.argv[2];
+      const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+      const res = withApplyLockOpMutex(lockPath, (opLock) => {
+        process.stdout.write(JSON.stringify({ entered: true, token: opLock.token, pid: process.pid }) + '\\n');
+        while (!existsSync(flagPath)) {
+          Atomics.wait(sleepBuf, 0, 0, 20);
+        }
+        return { stillActive: opLock.isActive(), token: opLock.token };
+      });
+      process.stdout.write(JSON.stringify({ finished: true, ...res }) + '\\n');
+    `
+    const holderProc = spawn(
+      process.execPath,
+      ['--input-type=module', '-e', holderScript, r3LockPath, stopFlagPath],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    )
+    let holderOut = ''
+    let holderErr = ''
+    let holderExited = false
+    const holderExitPromise = new Promise((r) =>
+      holderProc.once('exit', (code) => {
+        holderExited = true
+        r(code)
+      })
+    )
+    const holderEntered = new Promise((resolveEntered, rejectEntered) => {
+      holderProc.stdout.on('data', (d) => {
+        holderOut += d.toString()
+        const nl = holderOut.indexOf('\n')
+        if (nl !== -1) {
+          try {
+            resolveEntered(JSON.parse(holderOut.slice(0, nl)))
+          } catch (e) {
+            rejectEntered(e)
+          }
+        }
+      })
+      holderProc.stderr.on('data', (d) => (holderErr += d.toString()))
+      holderProc.once('exit', () => rejectEntered(new Error(`holder exited early: ${holderErr}`)))
+    })
+    try {
+      const entered = await holderEntered
+      assert.equal(entered.entered, true)
+      const ownerFilePath = join(r3OpDir, `${entered.token}.owner`)
+      assert.equal(existsSync(ownerFilePath), true, '.op mutex must record owner token file')
+
+      // Pause the live holder with SIGSTOP and also backdate mtime to prove age alone never triggers reclaim
+      if (process.platform !== 'win32') {
+        holderProc.kill('SIGSTOP')
+      }
+      const oldTime = new Date(Date.now() - 60_000)
+      utimesSync(r3OpDir, oldTime, oldTime)
+      utimesSync(ownerFilePath, oldTime, oldTime)
+
+      // Hold the real SIGSTOP pause across >5s wall time while contenders attempt to acquire/update/release
+      await new Promise((r) => setTimeout(r, 3200))
+      assert.throws(
+        () => acquireApplyLockAtomic(r3LockPath),
+        (e) => e?.code === 'APPLY_LOCK_ACTIVE',
+        'contender must NOT steal .op mutex from alive paused holder even across >5s pause'
+      )
+      assert.throws(
+        () => withApplyLockOpMutex(r3LockPath, () => true, { waitMs: 120 }),
+        (e) => e?.code === 'APPLY_LOCK_ACTIVE'
+      )
+      assert.throws(
+        () => updateApplyLockOwned(r3LockPath, heldLock.token, { stage: 'stolen' }),
+        (e) => e?.code === 'APPLY_LOCK_ACTIVE'
+      )
+      assert.throws(
+        () => releaseApplyLockOwned(r3LockPath, { token: heldLock.token }),
+        (e) => e?.code === 'APPLY_LOCK_ACTIVE'
+      )
+      assert.equal(existsSync(ownerFilePath), true, 'alive paused holder .owner file must remain intact')
+      assert.equal(JSON.parse(readFileSync(r3LockPath, 'utf8')).stage, 'initial', 'apply.lock must remain untouched while holder is paused')
+
+      // Resume holder and let it finish cleanly
+      writeFileSync(stopFlagPath, 'go', 'utf8')
+      if (process.platform !== 'win32') {
+        holderProc.kill('SIGCONT')
+      }
+      const exitCode = await holderExitPromise
+      assert.equal(exitCode, 0, `resumed holder should exit cleanly: ${holderErr}`)
+      const lines = holderOut.trim().split('\n').map((l) => JSON.parse(l))
+      assert.equal(lines[1]?.finished, true)
+      assert.equal(lines[1]?.stillActive, true, 'resumed holder must confirm same .op generation remained active')
+      assert.equal(existsSync(r3OpDir), false, 'holder must clean up .op after finishing')
+
+      // Now update and release succeed
+      assert.equal(updateApplyLockOwned(r3LockPath, heldLock.token, { stage: 'updated' }), true)
+      assert.equal(JSON.parse(readFileSync(r3LockPath, 'utf8')).stage, 'updated')
+      assert.equal(releaseApplyLockOwned(r3LockPath, { token: heldLock.token }), true)
+      assert.equal(existsSync(r3LockPath), false)
+    } finally {
+      if (!holderExited) {
+        try {
+          holderProc.kill('SIGCONT')
+        } catch {}
+        try {
+          holderProc.kill('SIGKILL')
+        } catch {}
+        await holderExitPromise
+      }
+    }
+
+    // (b) Crashed holder (SIGKILL) leaves dead PID in .op -> promptly reclaimed without waiting 5s
+    const deadScript = `
+      import { withApplyLockOpMutex } from ${JSON.stringify(join(ROOT_DIR, 'skills', 'orca-migrate', 'scripts', 'orca-store.mjs'))};
+      const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+      withApplyLockOpMutex(process.argv[1], (opLock) => {
+        process.stdout.write(opLock.token + '\\n');
+        Atomics.wait(sleepBuf, 0, 0, 30000);
+      });
+    `
+    const deadProc = spawn(process.execPath, ['--input-type=module', '-e', deadScript, r3LockPath], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    const deadExit = new Promise((r) => deadProc.once('exit', r))
+    const deadToken = await new Promise((resolveTok, rejectTok) => {
+      let buf = ''
+      deadProc.stdout.on('data', (d) => {
+        buf += d.toString()
+        if (buf.includes('\n')) resolveTok(buf.trim())
+      })
+      deadProc.once('exit', () => rejectTok(new Error('dead holder exited early')))
+    })
+    deadProc.kill('SIGKILL')
+    await deadExit
+    assert.equal(existsSync(join(r3OpDir, `${deadToken}.owner`)), true)
+    const t0 = Date.now()
+    const reclaimedAfterCrash = acquireApplyLockAtomic(r3LockPath)
+    assert.ok(Date.now() - t0 < 2000, 'crashed .op holder must be reclaimed promptly without waiting 5s')
+    assert.equal(releaseApplyLockOwned(r3LockPath, { token: reclaimedAfterCrash.token }), true)
+
+    // (c) Linux reused-PID .op owner (same boot, live PID, mismatched start ticks) is also reclaimed promptly
+    if (process.platform === 'linux') {
+      const staleOpToken = randomUUID()
+      mkdirSync(r3OpDir, { mode: 0o700 })
+      writeFileSync(
+        join(r3OpDir, `${staleOpToken}.owner`),
+        JSON.stringify({
+          token: staleOpToken,
+          pid: process.pid,
+          host: hostname(),
+          platform: process.platform,
+          pidNamespace: readCurrentPidNs(),
+          bootIdentity: readCurrentBootId(),
+          machineIdentity: readCurrentMachineId(),
+          processStartIdentity: 'linux-start-ticks:1'
+        }),
+        'utf8'
+      )
+      const reclaimedReused = acquireApplyLockAtomic(r3LockPath)
+      assert.equal(releaseApplyLockOwned(r3LockPath, { token: reclaimedReused.token }), true)
+    }
+
+    // (d) Replaced .op generation is detected by isActive()/assertActive() and finally does NOT delete the newer generation
+    const newerToken = randomUUID()
+    withApplyLockOpMutex(r3LockPath, (opLock) => {
+      assert.equal(opLock.isActive(), true)
+      rmSync(r3OpDir, { recursive: true, force: true })
+      mkdirSync(r3OpDir, { mode: 0o700 })
+      writeFileSync(
+        join(r3OpDir, `${newerToken}.owner`),
+        JSON.stringify({
+          token: newerToken,
+          pid: process.pid,
+          host: hostname(),
+          platform: process.platform,
+          pidNamespace: readCurrentPidNs(),
+          bootIdentity: readCurrentBootId(),
+          machineIdentity: readCurrentMachineId(),
+          processStartIdentity:
+            process.platform === 'linux' ? `linux-start-ticks:${readCurrentStartTicks(process.pid)}` : null
+        }),
+        'utf8'
+      )
+      assert.equal(opLock.isActive(), false, 'replaced .op generation must fail isActive()')
+      assert.throws(() => opLock.assertActive(), (e) => e?.code === 'APPLY_LOCK_MUTEX_LOST')
+    })
+    assert.equal(existsSync(join(r3OpDir, `${newerToken}.owner`)), true, 'old .op finally must NOT delete newer generation')
+    rmSync(r3OpDir, { recursive: true, force: true })
+
+    console.log('✓ Test 28 passed: R3 apply.lock .op mutex enforces owner liveness & generation safety')
+  }
+
+  // 29. Regression (R4): rollback preserves Bot root directory 0700 permissions (both restored dir & retained backup)
+  if (process.platform !== 'win32') {
+    const r4Host = makeFakeHost(join(work, 'r4-host'))
+    const r4Tpl = join(work, 'r4-tpl')
+    mkdirSync(join(r4Tpl, 'files'), { recursive: true })
+    writeFileSync(join(r4Tpl, 'files', 'SOUL.md'), '# Updated R4\n', 'utf8')
+    writeFileSync(
+      join(r4Tpl, 'template.json'),
+      JSON.stringify({
+        formatVersion: 3,
+        slug: 'r4-bot',
+        description: 'R4 root permissions test',
+        bot: { name: 'R4 Bot', defaultFolder: 'r4-bot', agent: 'claude', avatar: null },
+        variables: [],
+        requirements: { agents: ['claude'], clis: [], notes: [] },
+        tools: [],
+        schedules: [],
+        hasAvatarFile: false,
+        hasMemorySeed: false
+      }),
+      'utf8'
+    )
+
+    applyBotTemplateToProfile(r4Host, r4Tpl, {}, activeDriver)
+    const r4BotDir = join(r4Host.botsRoot, 'r4-bot')
+    writeFileSync(join(r4BotDir, 'SOUL.md'), '# Original R4\n', 'utf8')
+    chmodSync(r4BotDir, 0o700)
+    assert.equal(statSync(r4BotDir).mode & 0o777, 0o700)
+
+    const failWriteDriver = {
+      readDocuments: activeDriver.readDocuments,
+      writeDocuments() {
+        throw new Error('Simulated R4 DB write failure')
+      }
+    }
+    assert.throws(
+      () => applyBotTemplateToProfile(r4Host, r4Tpl, { allowUpdate: true }, failWriteDriver),
+      /Simulated R4 DB write failure/
+    )
+    assert.equal(readFileSync(join(r4BotDir, 'SOUL.md'), 'utf8'), '# Original R4\n')
+    assert.equal(statSync(r4BotDir).mode & 0o777, 0o700, 'Bot root directory must remain 0700 after rollback')
+
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const failRestoreDriver = {
+        readDocuments: activeDriver.readDocuments,
+        writeDocuments() {
+          chmodSync(r4Host.botsRoot, 0o555)
+          throw new Error('Simulated R4 restore failure')
+        }
+      }
+      let r4BackupRoot = null
+      try {
+        let caught = null
+        try {
+          applyBotTemplateToProfile(r4Host, r4Tpl, { allowUpdate: true }, failRestoreDriver)
+        } catch (err) {
+          caught = err
+        }
+        assert.ok(caught?.rollbackBackupPath)
+        assert.equal(
+          statSync(caught.rollbackBackupPath).mode & 0o777,
+          0o700,
+          'retained rollback backup root must also preserve 0700 mode'
+        )
+        r4BackupRoot = dirname(caught.rollbackBackupPath)
+      } finally {
+        chmodSync(r4Host.botsRoot, 0o755)
+        if (r4BackupRoot) {
+          rmSync(r4BackupRoot, { recursive: true, force: true })
+        }
+      }
+
+      // Updating existing writable files inside a 0555 Bot root must succeed, keep 0555 on target, and clean up temp backup
+      const r4RoHost = makeFakeHost(join(work, 'r4-ro-host'))
+      const createdRo = applyBotTemplateToProfile(r4RoHost, r4Tpl, {}, activeDriver)
+      const r4RoBotDir = join(r4RoHost.botsRoot, 'r4-bot')
+      writeFileSync(join(r4Tpl, 'files', 'SOUL.md'), '# Updated Inside 0555 Root\n', 'utf8')
+      const beforeRollbackDirs = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith('orca-bot-rollback-')))
+      chmodSync(r4RoBotDir, 0o555)
+      try {
+        const updatedRo = applyBotTemplateToProfile(r4RoHost, r4Tpl, { allowUpdate: true }, activeDriver)
+        assert.equal(updatedRo.action, 'update')
+        assert.equal(updatedRo.revision, createdRo.revision + 1, 'DB revision must advance on 0555 root update')
+        assert.equal(readFileSync(join(r4RoBotDir, 'SOUL.md'), 'utf8'), '# Updated Inside 0555 Root\n')
+        assert.equal(statSync(r4RoBotDir).mode & 0o777, 0o555, 'target Bot root must remain 0555 after update')
+        const leakedRollbackDirs = readdirSync(tmpdir()).filter(
+          (n) => n.startsWith('orca-bot-rollback-') && !beforeRollbackDirs.has(n)
+        )
+        assert.deepEqual(leakedRollbackDirs, [], 'temporary rollback backup must be cleaned up after 0555 root update')
+      } finally {
+        chmodSync(r4RoBotDir, 0o755)
+      }
+    }
+    console.log('✓ Test 29 passed: R4 rollback preserves Bot root directory 0700 permissions & cleans 0555 backup')
+  }
+
+  // 30. Regression (R5 + R6): Linux Node entry script matching rejects trailing data args & template-spec optional fields
+  {
+    if (process.platform === 'linux') {
+      const r5Dir = join(work, 'r5-node-entry')
+      mkdirSync(r5Dir, { recursive: true })
+      const normalScript = join(r5Dir, 'normal-worker.js')
+      const preloadNamedOrcad = join(r5Dir, 'orcad-server.js')
+      writeFileSync(normalScript, 'setInterval(() => {}, 1000);\n', 'utf8')
+      writeFileSync(preloadNamedOrcad, '/* preload or server fixture */\n', 'utf8')
+      const realEntryOrcad = join(r5Dir, 'sub', 'orcad-server.js')
+      mkdirSync(dirname(realEntryOrcad), { recursive: true })
+      writeFileSync(realEntryOrcad, 'setInterval(() => {}, 1000);\n', 'utf8')
+
+      const spawnAndCheck = async (args, expectedOk, desc) => {
+        const p = spawn(process.execPath, args, { stdio: 'ignore' })
+        const exited = new Promise((r) => p.once('exit', r))
+        try {
+          const id = { bootId: readCurrentBootId(), linuxStartTicks: readCurrentStartTicks(p.pid) }
+          const check = verifyProcessIdentityForSignal(p.pid, { kind: 'orcad', identity: id })
+          assert.equal(check.ok, expectedOk, desc)
+        } finally {
+          p.kill('SIGTERM')
+          await exited
+        }
+      }
+
+      // Must reject: normal entry script with orcad-server.js passed as trailing data arg
+      await spawnAndCheck(
+        [normalScript, '/opt/orca/orcad-server.js'],
+        false,
+        'normal node entry script with trailing orcad-server.js data arg must be rejected'
+      )
+      await spawnAndCheck(
+        ['-e', 'setInterval(() => {}, 1000)', 'orcad-server.js'],
+        false,
+        'node -e with trailing orcad-server.js arg must be rejected'
+      )
+      await spawnAndCheck(
+        ['-r', preloadNamedOrcad, normalScript],
+        false,
+        'node -r orcad-server.js normal-worker.js must be rejected because entry is normal-worker.js'
+      )
+
+      // Must accept: recognized Node options followed by real orcad-server.js entry script
+      await spawnAndCheck(
+        ['--enable-source-maps', '--max-old-space-size=512', realEntryOrcad, '--flag', 'data'],
+        true,
+        'node with recognized options before orcad-server.js entry must be accepted'
+      )
+      await spawnAndCheck(
+        ['--', realEntryOrcad, 'extra-data'],
+        true,
+        'node with -- terminator before orcad-server.js entry must be accepted'
+      )
+    }
+
+    // Fail closed on unrecognized / non-file / malformed argv forms (including inline = and underscore aliases)
+    assert.equal(isExpectedOrcaArgv(['node', 'normal.js', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--unknown-opt', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--unknown-opt=x', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--unknown_opt=x', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--build-snapshot-config=/x.json', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--build_snapshot_config=/x.json', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--experimental_sea_config=/x.json', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--experimental_config_file=/x.json', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--entry_url', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--enable-source-maps=true', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--max-old-space-size', '512', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '-pe', '1', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--eval=1', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '-', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '-c', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--test', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--require', '/opt/orca/orcad-server.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['node', '--require=/opt/orca/orcad-server.js', 'normal.js'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['orca', 'chat', 'serve'], 'orcad'), false)
+    assert.equal(isExpectedOrcaArgv(['electron', '/opt/other-app', '/opt/orca'], 'desktop'), false)
+    // Recognized inline / underscore options still identify a real orcad-server.js entry
+    assert.equal(isExpectedOrcaArgv(['node', '-r', '/opt/preload.js', '/opt/orca/orcad-server.js'], 'orcad'), true)
+    assert.equal(isExpectedOrcaArgv(['node', '--max-old-space-size=512', '/opt/orca/orcad-server.js'], 'orcad'), true)
+    assert.equal(isExpectedOrcaArgv(['node', '--max_old_space_size=512', '--enable_source_maps', '--require=/opt/preload.js', '/opt/orca/orcad-server.js'], 'orcad'), true)
+    assert.equal(isExpectedOrcaArgv(['node', '--inspect=0', '/opt/orca/orcad-server.js'], 'orcad'), true)
+
+    // R6: template-spec.md must describe sidebarOrder and permissionMode as optional fields, not required fields
+    const specDoc = readFileSync(join(ROOT_DIR, 'skills', 'orca-migrate', 'references', 'template-spec.md'), 'utf8')
+    assert.equal(/required(?: stored)? fields \([^)]*sidebarOrder[^)]*\)/i.test(specDoc), false)
+    assert.equal(/required(?: stored)? fields \([^)]*permissionMode[^)]*\)/i.test(specDoc), false)
+    assert.match(specDoc, /optional fields \([^)]*sidebarOrder[^)]*permissionMode[^)]*\)/i)
+
+    console.log('✓ Test 30 passed: R5 strict Linux Node entry matching & R6 template-spec optional fields')
   }
 
   console.log('\nALL TESTS PASSED')

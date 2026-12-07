@@ -83,7 +83,7 @@ Each Bot template is stored in its own independent directory under `bots/<slug>/
   - `apply` refuses to overwrite a target folder that already exists in `profile-state.db` or on disk under `botsRoot` unless `--update` (`allowUpdate: true`) is explicitly provided. Choose a distinct `--folder` to instantiate a separate Bot from the same template.
 - **Orca Database Contracts (enforced by `scripts/template-core.mjs` & `scripts/orca-store.mjs`)**:
   - Legacy 7 agents (`claude`, `codex`, `grok`, `opencode`, `omp`, `pi`, `antigravity`) live in `bots`; newer agents live in `botsNewerAgents` with `botOrder` (both deleted when empty).
-  - `firstRun` is omitted on created Bots (Orca's `BotSchema` accepts only `true` or `undefined`), and required fields (`name`, `agent`, `avatar`, `notifications`, `sidebarOrder`, `permissionMode`) are validated before write.
+  - `firstRun` is omitted on created Bots (Orca's `BotSchema` accepts only `true` or `undefined`); required stored fields (`name`, `agent`, `avatar`, `notifications`) and optional fields (`sidebarOrder`, `permissionMode`, validated when provided) are checked before write.
   - Custom `avatar.png` must be a square PNG between `512x512` and `2000x2000` pixels and `<= 2 MB`, with `bot.avatar` normalized to `upload:<sha256_16>` from the written file bytes.
   - Local `Bots` `ProjectGroup` (`parentPath === botsRoot`, `connectionId: null`), `FolderWorkspace`, and generated `AGENTS.md` / `CLAUDE.md` / `bot.json` are created or updated with target-host metadata.
   - Restored `Automation` schedules use Orca's `rrule` schema (`workspaceMode: "existing"`, `workspaceId: "folder:<folderWorkspaceId>"`, `bot: { botId, runsIn: "new", resultsTo: "chat" }`) and are always created paused (`enabled: false`).

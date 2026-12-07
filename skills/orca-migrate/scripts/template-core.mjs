@@ -1368,6 +1368,33 @@ function copyTreeVerbatim(srcRoot, dstRoot) {
     }
   }
   walk(srcRoot, dstRoot)
+  if (process.platform !== 'win32') {
+    chmodSync(dstRoot, rootStat.mode & 0o777)
+  }
+}
+
+/** Restores owner rwx on our own temporary rollback directories (never following symlinks) before recursive removal. */
+function removeTempRollbackDir(rollbackDir) {
+  if (process.platform !== 'win32') {
+    const makeDirsWritable = (dirPath) => {
+      const st = lstatOrNull(dirPath)
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+        return
+      }
+      if ((st.mode & 0o700) !== 0o700) {
+        chmodSync(dirPath, (st.mode & 0o777) | 0o700)
+      }
+      for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+        const childPath = join(dirPath, entry.name)
+        const childStat = lstatOrNull(childPath)
+        if (childStat && !childStat.isSymbolicLink() && childStat.isDirectory()) {
+          makeDirsWritable(childPath)
+        }
+      }
+    }
+    makeDirsWritable(rollbackDir)
+  }
+  rmSync(rollbackDir, { recursive: true, force: true })
 }
 
 function mergeRestoredBotTools(targetHome, portableTools) {
@@ -1555,6 +1582,7 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
     const rollbackDir = existedBefore ? mkdtempSync(join(tmpdir(), 'orca-bot-rollback-')) : null
     const savedCopy = rollbackDir ? join(rollbackDir, folder) : null
     let keepRollbackBackup = false
+    let rollbackCleaned = false
     let restoredAutomations = 0
     let targetMutated = false
 
@@ -1835,7 +1863,7 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
       { expectedRevision: snap.revision }
     )
 
-    return {
+    const result = {
       dryRun: false,
       action: existingIdx >= 0 ? 'update' : 'create',
       slug: template.slug,
@@ -1850,6 +1878,16 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
       revision,
       requirements: template.requirements ?? { agents: [agent], clis: [], notes: [] }
     }
+    if (rollbackDir && !keepRollbackBackup) {
+      rollbackCleaned = true
+      try {
+        removeTempRollbackDir(rollbackDir)
+      } catch (cleanupError) {
+        const msg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
+        result.warnings = [`Failed to clean up temporary rollback backup (${rollbackDir}): ${msg}`]
+      }
+    }
+    return result
   } catch (error) {
     if (targetMutated) {
       try {
@@ -1874,8 +1912,12 @@ export function applyBotTemplateToProfile(paths, templateDir, options = {}, driv
     }
     throw error
     } finally {
-      if (rollbackDir && !keepRollbackBackup) {
-        rmSync(rollbackDir, { recursive: true, force: true })
+      if (rollbackDir && !keepRollbackBackup && !rollbackCleaned) {
+        try {
+          removeTempRollbackDir(rollbackDir)
+        } catch {
+          // Best-effort cleanup on error path so cleanup failures never mask the original apply/rollback error.
+        }
       }
     }
   } finally {

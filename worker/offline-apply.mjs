@@ -50,7 +50,7 @@ function requestGracefulQuit(pid, plat = process.platform, identity = null) {
   if (!isPidAlive(pid)) {
     return
   }
-  const identityCheck = verifyProcessIdentityForSignal(pid, { kind: 'desktop', identity })
+  const identityCheck = verifyProcessIdentityForSignal(pid, { kind: 'desktop', identity, platform: plat })
   if (!identityCheck.ok) {
     throw new Error(`Refusing to send quit signal to PID ${pid}: ${identityCheck.reason}`)
   }
@@ -117,6 +117,8 @@ export async function runOfflineApply(planPath, options = {}) {
   const plan = JSON.parse(readFileSync(planPath, 'utf8'))
   const timeoutMs = options.timeoutMs ?? plan.waitTimeoutMs ?? DEFAULT_AUTO_QUIT_TIMEOUT_MS
   const settleMs = options.settleMs ?? POST_EXIT_SETTLE_MS
+  const pollIntervalMs = options.pollIntervalMs ?? POLL_INTERVAL_MS
+  const effectivePlatform = options.platform ?? plan.platform ?? process.platform
   let didQuit = false
 
   try {
@@ -134,25 +136,48 @@ export async function runOfflineApply(planPath, options = {}) {
       await sleep(plan.initialDelayMs)
     }
 
-    if (plan.autoQuit && plan.orcaPid) {
+    if (plan.autoQuit) {
+      if (!plan.orcaPid) {
+        throw new Error('Refusing auto-quit: Orca host process identity is not verified.')
+      }
       assertApplyLockOwned(plan, 'before requesting Orca quit')
       console.log(`[orca-bot-templates] Requesting graceful quit for Orca PID ${plan.orcaPid}`)
-      requestGracefulQuit(plan.orcaPid, plan.platform, plan.orcaIdentity ?? null)
+      requestGracefulQuit(plan.orcaPid, effectivePlatform, plan.orcaIdentity ?? null)
     }
 
-    if (plan.orcaPid) {
+    // Separate read-only exit waiting from signal permission so manual quits still wait up to timeoutMs
+    // even when the host PID cannot be verified for signaling.
+    const shouldWaitForProfileExit = Boolean(plan.waitForExit && plan.paths?.userDataPath)
+    if (plan.orcaPid || shouldWaitForProfileExit) {
       const deadline = Date.now() + timeoutMs
-      while (isPidAlive(plan.orcaPid)) {
-        if (Date.now() > deadline) {
+      let sawRunning = false
+      while (true) {
+        const pidAlive = Boolean(plan.orcaPid && isPidAlive(plan.orcaPid))
+        if (plan.orcaPid && !pidAlive) {
+          didQuit = true
+        }
+        const running = !pidAlive && shouldWaitForProfileExit ? detectRunningOrca(plan.paths.userDataPath) : null
+        if (!pidAlive && !running?.running) {
+          break
+        }
+        assertApplyLockOwned(plan, 'while waiting for Orca to exit')
+        sawRunning = true
+        if (Date.now() >= deadline) {
+          if (pidAlive) {
+            throw new Error(
+              `Timed out waiting for Orca (PID ${plan.orcaPid}) to exit; database was left untouched.`
+            )
+          }
           throw new Error(
-            `Timed out waiting for Orca (PID ${plan.orcaPid}) to exit; database was left untouched.`
+            `Timed out waiting for Orca to exit (${running.kind}${running.pid ? ` PID ${running.pid}` : ''}, ${running.source}); database was left untouched.`
           )
         }
-        await sleep(POLL_INTERVAL_MS)
+        await sleep(pollIntervalMs)
       }
-      didQuit = true
-      if (settleMs > 0) {
-        await sleep(settleMs)
+      if (plan.orcaPid || sawRunning) {
+        if (settleMs > 0) {
+          await sleep(settleMs)
+        }
       }
     }
 

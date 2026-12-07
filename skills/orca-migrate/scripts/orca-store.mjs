@@ -11,7 +11,6 @@ import {
   realpathSync,
   renameSync,
   rmdirSync,
-  rmSync,
   statSync,
   unlinkSync,
   writeFileSync
@@ -28,7 +27,6 @@ const RESTART_MARKER_WINDOW_MS = 90_000
 const START_TIME_TOLERANCE_MS = 5_000
 const APPLY_LOCK_CORRUPT_GRACE_MS = 10_000
 const APPLY_LOCK_MUTEX_WAIT_MS = 2_000
-const APPLY_LOCK_MUTEX_STALE_MS = 5_000
 const SLEEP_INT32 = new Int32Array(new SharedArrayBuffer(4))
 
 let cachedBootId
@@ -270,22 +268,284 @@ function readLinuxProcessArgv(pid) {
   }
 }
 
-function isExpectedOrcaArgv(argv, kind) {
+const NODE_DISQUALIFYING_FLAGS = new Set([
+  '-',
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '-c',
+  '--check',
+  '-i',
+  '--interactive',
+  '-h',
+  '--help',
+  '-v',
+  '--version',
+  '--run',
+  '--test',
+  '--entry-url',
+  '--v8-options',
+  '--completion-bash',
+  '--build-snapshot',
+  '--build-snapshot-config',
+  '--experimental-config-file',
+  '--experimental-default-config-file',
+  '--experimental-sea-config',
+  '--snapshot-blob',
+  '--prof-process'
+])
+
+const NODE_VALUE_FLAGS = new Set([
+  '-r',
+  '--require',
+  '-C',
+  '--conditions',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--input-type',
+  '--title',
+  '--env-file',
+  '--env-file-if-exists',
+  '--redirect-warnings',
+  '--disable-warning',
+  '--disable-proto',
+  '--diagnostic-dir',
+  '--cpu-prof-dir',
+  '--cpu-prof-interval',
+  '--cpu-prof-name',
+  '--heap-prof-dir',
+  '--heap-prof-interval',
+  '--heap-prof-name',
+  '--heapsnapshot-near-heap-limit',
+  '--heapsnapshot-signal',
+  '--report-dir',
+  '--report-directory',
+  '--report-filename',
+  '--report-signal',
+  '--icu-data-dir',
+  '--localstorage-file',
+  '--openssl-config',
+  '--secure-heap',
+  '--secure-heap-min',
+  '--tls-cipher-list',
+  '--tls-keylog',
+  '--dns-result-order',
+  '--unhandled-rejections',
+  '--use-largepages',
+  '--max-http-header-size',
+  '--max-old-space-size-percentage',
+  '--v8-pool-size',
+  '--network-family-autoselection-attempt-timeout',
+  '--inspect-port',
+  '--debug-port',
+  '--inspect-publish-uid',
+  '--allow-fs-read',
+  '--allow-fs-write',
+  '--trace-event-categories',
+  '--trace-event-file-pattern',
+  '--trace-require-module',
+  '--watch-path',
+  '--watch-kill-signal',
+  '--experimental-package-map'
+])
+
+const NODE_INLINE_ONLY_VALUE_FLAGS = new Set([
+  '--force-fips',
+  '--inspect',
+  '--inspect-brk',
+  '--inspect-wait',
+  '--max-old-space-size',
+  '--max-semi-space-size',
+  '--stack-size'
+])
+
+const NODE_BOOLEAN_FLAGS = new Set([
+  '--abort-on-uncaught-exception',
+  '--allow-addons',
+  '--allow-child-process',
+  '--allow-inspector',
+  '--allow-openssl-store',
+  '--allow-wasi',
+  '--allow-worker',
+  '--cpu-prof',
+  '--disable-sigusr1',
+  '--disable-wasm-trap-handler',
+  '--disallow-code-generation-from-strings',
+  '--enable-etw-stack-walking',
+  '--enable-fips',
+  '--enable-fips-indicator-events',
+  '--enable-network-family-autoselection',
+  '--enable-source-maps',
+  '--experimental-addon-modules',
+  '--experimental-eventsource',
+  '--experimental-import-meta-resolve',
+  '--experimental-import-text',
+  '--experimental-inspector-network-resource',
+  '--experimental-network-inspection',
+  '--experimental-print-required-tla',
+  '--experimental-require-module',
+  '--experimental-sqlite',
+  '--experimental-storage-inspection',
+  '--experimental-stream-iter',
+  '--experimental-strip-types',
+  '--experimental-transform-types',
+  '--experimental-vm-modules',
+  '--experimental-webstorage',
+  '--experimental-worker-inspection',
+  '--expose-gc',
+  '--force-context-aware',
+  '--force-fips',
+  '--force-node-api-uncaught-exceptions-policy',
+  '--frozen-intrinsics',
+  '--heap-prof',
+  '--insecure-http-parser',
+  '--inspect',
+  '--inspect-brk',
+  '--inspect-wait',
+  '--interpreted-frames-native-stack',
+  '--jitless',
+  '--no-addons',
+  '--no-async-context-frame',
+  '--no-deprecation',
+  '--no-experimental-detect-module',
+  '--no-experimental-global-navigator',
+  '--no-experimental-repl-await',
+  '--no-experimental-require-module',
+  '--no-experimental-sqlite',
+  '--no-experimental-websocket',
+  '--no-extra-info-on-fatal-exception',
+  '--no-force-async-hooks-checks',
+  '--no-global-search-paths',
+  '--no-network-family-autoselection',
+  '--no-require-module',
+  '--no-strip-types',
+  '--no-warnings',
+  '--node-memory-debug',
+  '--openssl-legacy-provider',
+  '--openssl-shared-config',
+  '--pending-deprecation',
+  '--permission',
+  '--permission-audit',
+  '--preserve-symlinks',
+  '--preserve-symlinks-main',
+  '--prof',
+  '--report-compact',
+  '--report-exclude-env',
+  '--report-exclude-network',
+  '--report-on-fatalerror',
+  '--report-on-signal',
+  '--report-uncaught-exception',
+  '--throw-deprecation',
+  '--tls-max-v1.2',
+  '--tls-max-v1.3',
+  '--tls-min-v1.0',
+  '--tls-min-v1.1',
+  '--tls-min-v1.2',
+  '--tls-min-v1.3',
+  '--trace-deprecation',
+  '--trace-env',
+  '--trace-env-js-stack',
+  '--trace-env-native-stack',
+  '--trace-exit',
+  '--trace-promises',
+  '--trace-sigint',
+  '--trace-sync-io',
+  '--trace-tls',
+  '--trace-uncaught',
+  '--trace-warnings',
+  '--track-heap-objects',
+  '--use-bundled-ca',
+  '--use-env-proxy',
+  '--use-openssl-ca',
+  '--use-system-ca',
+  '--watch',
+  '--watch-preserve-output',
+  '--zero-fill-buffers'
+])
+
+/**
+ * Resolves the single entry script executed by `node`, normalizing long option underscores
+ * to hyphens and skipping only recognized non-entry-changing options (and their arguments).
+ * Fails closed (returns null) for eval/stdin/check/test/snapshot/config modes or any
+ * unrecognized option form (with or without `=`).
+ */
+function resolveNodeEntryScript(argv) {
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (!arg) {
+      return null
+    }
+    if (arg === '--') {
+      const next = argv[i + 1]
+      return next && next !== '-' ? next : null
+    }
+    if (!arg.startsWith('-')) {
+      return arg
+    }
+    if (NODE_DISQUALIFYING_FLAGS.has(arg)) {
+      return null
+    }
+    if (arg.startsWith('--')) {
+      const eqIdx = arg.indexOf('=')
+      const rawName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg
+      // Node treats underscores and hyphens as equivalent in long option names.
+      const name = `--${rawName.slice(2).replace(/_/g, '-')}`
+      if (NODE_DISQUALIFYING_FLAGS.has(name)) {
+        return null
+      }
+      if (eqIdx !== -1) {
+        if (NODE_VALUE_FLAGS.has(name) || NODE_INLINE_ONLY_VALUE_FLAGS.has(name)) {
+          continue
+        }
+        return null
+      }
+      if (NODE_VALUE_FLAGS.has(name)) {
+        if (i + 1 >= argv.length) {
+          return null
+        }
+        i += 1
+        continue
+      }
+      if (NODE_BOOLEAN_FLAGS.has(name)) {
+        continue
+      }
+      return null
+    }
+    if (NODE_VALUE_FLAGS.has(arg)) {
+      if (i + 1 >= argv.length) {
+        return null
+      }
+      i += 1
+      continue
+    }
+    return null
+  }
+  return null
+}
+
+function resolveFirstNonOptionArg(argv) {
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (!arg) {
+      return null
+    }
+    if (arg === '--') {
+      return argv[i + 1] || null
+    }
+    if (!arg.startsWith('-')) {
+      return arg
+    }
+  }
+  return null
+}
+
+export function isExpectedOrcaArgv(argv, kind) {
   if (!Array.isArray(argv) || argv.length === 0 || !argv[0]) {
     return false
   }
   const exeBase = basename(argv[0]).toLowerCase()
-  const scriptArgs = []
-  for (let i = 1; i < argv.length; i += 1) {
-    const arg = argv[i]
-    if (arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print') {
-      i += 1
-      continue
-    }
-    if (!arg.startsWith('-')) {
-      scriptArgs.push(arg)
-    }
-  }
 
   if (kind === 'desktop') {
     // Electron child processes (renderer/gpu/utility) pass --type=...; only signal the main desktop host.
@@ -296,7 +556,8 @@ function isExpectedOrcaArgv(argv, kind) {
       return true
     }
     if (/^electron(?:\.exe)?$/i.test(exeBase)) {
-      return scriptArgs.some((arg) => /(?:^|[\\/])orca(?:-desktop|-ide|-dev)?(?:[\\/]|$)/i.test(arg))
+      const appArg = resolveFirstNonOptionArg(argv)
+      return appArg !== null && /(?:^|[\\/])orca(?:-desktop|-ide|-dev)?(?:[\\/]|$)/i.test(appArg)
     }
     return false
   }
@@ -305,10 +566,12 @@ function isExpectedOrcaArgv(argv, kind) {
     return true
   }
   if (/^orca(?:-ide|-dev)?(?:\.exe)?$/i.test(exeBase)) {
-    return scriptArgs.some((arg) => arg === 'serve' || /^orcad(?:-server)?\.c?m?js$/i.test(basename(arg)))
+    const firstArg = resolveFirstNonOptionArg(argv)
+    return firstArg === 'serve' || (firstArg !== null && /^orcad(?:-server)?\.c?m?js$/i.test(basename(firstArg)))
   }
   if (/^node(?:\.exe)?$/i.test(exeBase)) {
-    return scriptArgs.some((arg) => /^orcad(?:-server)?\.c?m?js$/i.test(basename(arg)))
+    const entry = resolveNodeEntryScript(argv)
+    return entry !== null && /^orcad(?:-server)?\.c?m?js$/i.test(basename(entry))
   }
   return false
 }
@@ -395,21 +658,31 @@ function attachObservedProcessSnapshot(pid, recordedIdentity) {
 }
 
 /**
- * Verifies that `pid` is proven to be the expected Orca/orcad process before sending SIGTERM.
+ * Verifies that `pid` is proven to be the expected Orca/orcad process before sending an exit signal.
  * On Linux, requires recorded start identity (bootId+ticks or startedAt) AND matching Orca argv/cmdline.
+ * Platforms without native identity verification fail closed as unverified.
  */
-export function verifyProcessIdentityForSignal(pid, { kind = 'orcad', identity = null } = {}) {
+export function verifyProcessIdentityForSignal(
+  pid,
+  { kind = 'orcad', identity = null, platform = process.platform } = {}
+) {
   if (!Number.isInteger(pid) || pid <= 0) {
-    return { ok: false, reason: `Invalid PID: ${pid}` }
+    return { ok: false, verified: false, reason: `Invalid PID: ${pid}` }
   }
   if (!isPidAlive(pid)) {
-    return { ok: false, reason: `Process ${pid} is not running` }
+    return { ok: false, verified: false, reason: `Process ${pid} is not running` }
   }
-  if (identity?.platform && identity.platform !== process.platform) {
-    return { ok: false, reason: `PID ${pid} platform mismatch (${identity.platform} !== ${process.platform})` }
+  if (identity?.platform && identity.platform !== platform) {
+    return { ok: false, verified: false, reason: `PID ${pid} platform mismatch (${identity.platform} !== ${platform})` }
   }
-  if (process.platform !== 'linux') {
-    return { ok: true }
+  if (platform !== 'linux' || process.platform !== 'linux') {
+    const unsupportedPlatform = platform !== 'linux' ? platform : process.platform
+    return {
+      ok: false,
+      verified: false,
+      unverified: true,
+      reason: `Process identity verification before signaling is unsupported on platform "${unsupportedPlatform}"; refusing to signal PID ${pid}`
+    }
   }
 
   const hasBootAndTicks = Boolean(
@@ -420,13 +693,15 @@ export function verifyProcessIdentityForSignal(pid, { kind = 'orcad', identity =
   if (!hasBootAndTicks && !hasStartedAtMs) {
     return {
       ok: false,
+      verified: false,
+      unverified: true,
       reason: `PID ${pid} lacks recorded start identity (bootId/linuxStartTicks or startedAt); refusing to signal`
     }
   }
 
   const currentBootId = readLinuxBootId()
   if (identity?.bootId && (!currentBootId || identity.bootId !== currentBootId)) {
-    return { ok: false, reason: `PID ${pid} bootId mismatch (stale record from previous boot)` }
+    return { ok: false, verified: false, reason: `PID ${pid} bootId mismatch (stale record from previous boot)` }
   }
 
   const currentTicks = readLinuxStartTicks(pid)
@@ -434,6 +709,7 @@ export function verifyProcessIdentityForSignal(pid, { kind = 'orcad', identity =
     if (!currentTicks || currentTicks !== String(identity.linuxStartTicks)) {
       return {
         ok: false,
+        verified: false,
         reason: `PID ${pid} start ticks mismatch (expected ${identity.linuxStartTicks}, actual ${currentTicks ?? 'unreadable'})`
       }
     }
@@ -443,6 +719,7 @@ export function verifyProcessIdentityForSignal(pid, { kind = 'orcad', identity =
     if (!currentTicks || currentTicks !== expectedTicks) {
       return {
         ok: false,
+        verified: false,
         reason: `PID ${pid} processStartIdentity mismatch (expected ${expectedTicks}, actual ${currentTicks ?? 'unreadable'})`
       }
     }
@@ -450,11 +727,17 @@ export function verifyProcessIdentityForSignal(pid, { kind = 'orcad', identity =
   if (hasStartedAtMs) {
     const actualStartMs = readLinuxProcessStartMs(pid)
     if (actualStartMs === null) {
-      return { ok: false, reason: `Cannot read start time for PID ${pid} to verify process identity` }
+      return {
+        ok: false,
+        verified: false,
+        unverified: true,
+        reason: `Cannot read start time for PID ${pid} to verify process identity`
+      }
     }
     if (Math.abs(actualStartMs - identity.startedAtMs) > START_TIME_TOLERANCE_MS) {
       return {
         ok: false,
+        verified: false,
         reason: `PID ${pid} start time mismatch (recorded ${identity.startedAtMs}, actual ${Math.round(actualStartMs)})`
       }
     }
@@ -462,25 +745,34 @@ export function verifyProcessIdentityForSignal(pid, { kind = 'orcad', identity =
 
   // Anti-TOCTOU snapshot checks tighten verification but never bypass recorded checks or Orca argv check.
   if (identity?.observedBootId && (!currentBootId || identity.observedBootId !== currentBootId)) {
-    return { ok: false, reason: `PID ${pid} observed bootId changed before signaling` }
+    return { ok: false, verified: false, reason: `PID ${pid} observed bootId changed before signaling` }
   }
   if (identity?.observedStartTicks && (!currentTicks || currentTicks !== String(identity.observedStartTicks))) {
-    return { ok: false, reason: `PID ${pid} observed start ticks changed before signaling` }
+    return { ok: false, verified: false, reason: `PID ${pid} observed start ticks changed before signaling` }
   }
 
   const argv = readLinuxProcessArgv(pid)
   if (!argv || argv.length === 0) {
-    return { ok: false, reason: `Cannot read /proc/${pid}/cmdline to verify process identity` }
+    return {
+      ok: false,
+      verified: false,
+      unverified: true,
+      reason: `Cannot read /proc/${pid}/cmdline to verify process identity`
+    }
   }
   const cmdline = argv.join(' ')
   const expectedObservedCmdline = identity?.observedCmdline ?? identity?.cmdline ?? null
   if (expectedObservedCmdline && cmdline !== expectedObservedCmdline) {
-    return { ok: false, reason: `PID ${pid} cmdline mismatch (process identity changed)` }
+    return { ok: false, verified: false, reason: `PID ${pid} cmdline mismatch (process identity changed)` }
   }
   if (!isExpectedOrcaArgv(argv, kind)) {
-    return { ok: false, reason: `PID ${pid} cmdline "${cmdline}" does not match expected ${kind} process` }
+    return {
+      ok: false,
+      verified: false,
+      reason: `PID ${pid} cmdline "${cmdline}" does not match expected ${kind} process`
+    }
   }
-  return { ok: true }
+  return { ok: true, verified: true, unverified: false }
 }
 
 function parseAccessOwnerFile(filePath) {
@@ -911,7 +1203,11 @@ function collectActiveParticipantIdentities(userDataPath) {
  * Resolves and verifies the Orca Desktop host target PID from recorded runtime/lock metadata.
  * Refuses unverified PIDs (missing start identity, mismatched start time/ticks, or non-Orca argv).
  */
-export function resolveOrcaHostTarget(userDataPath, fallbackPpid = process.ppid) {
+export function resolveOrcaHostTarget(
+  userDataPath,
+  fallbackPpid = process.ppid,
+  { platform = process.platform } = {}
+) {
   const candidates = []
   const recordedByPid = collectActiveParticipantIdentities(userDataPath)
 
@@ -952,6 +1248,19 @@ export function resolveOrcaHostTarget(userDataPath, fallbackPpid = process.ppid)
     candidates.push({ pid: fallbackPpid, source: 'ppid' })
   }
 
+  if (platform !== 'linux' || process.platform !== 'linux') {
+    const unsupportedPlatform = platform !== 'linux' ? platform : process.platform
+    return {
+      pid: null,
+      source: candidates[0]?.source ?? null,
+      ppidMatches: false,
+      verified: false,
+      unverified: true,
+      reason: `Process identity verification before signaling is unsupported on platform "${unsupportedPlatform}"`,
+      identity: null
+    }
+  }
+
   const seenPids = new Set()
   const verifiedCandidates = []
   let firstFailure = null
@@ -962,7 +1271,11 @@ export function resolveOrcaHostTarget(userDataPath, fallbackPpid = process.ppid)
     }
     seenPids.add(candidate.pid)
     const recorded = recordedByPid.get(candidate.pid) ?? null
-    const check = verifyProcessIdentityForSignal(candidate.pid, { kind: 'desktop', identity: recorded })
+    const check = verifyProcessIdentityForSignal(candidate.pid, {
+      kind: 'desktop',
+      identity: recorded,
+      platform
+    })
     if (check.ok) {
       verifiedCandidates.push({
         pid: candidate.pid,
@@ -983,6 +1296,7 @@ export function resolveOrcaHostTarget(userDataPath, fallbackPpid = process.ppid)
       source: chosen.source,
       ppidMatches: chosen.ppidMatches,
       verified: true,
+      unverified: false,
       reason: null,
       identity: attachObservedProcessSnapshot(chosen.pid, chosen.recorded)
     }
@@ -993,6 +1307,7 @@ export function resolveOrcaHostTarget(userDataPath, fallbackPpid = process.ppid)
     source: firstFailure?.source ?? null,
     ppidMatches: false,
     verified: false,
+    unverified: true,
     reason: firstFailure?.reason ?? 'No verified Orca Desktop host process found',
     identity: null
   }
@@ -1007,38 +1322,118 @@ export function resolveApplyLockPath(env = process.env, home = homedir()) {
   return join(resolveSyncHome(env, home), 'apply.lock')
 }
 
-function withApplyLockOpMutex(lockPath, fn) {
+function reclaimStaleApplyLockOpDir(opDir) {
+  let entries
+  try {
+    const st = lstatSync(opDir)
+    if (!st.isDirectory()) {
+      return false
+    }
+    entries = readdirSync(opDir)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return true
+    }
+    return false
+  }
+  if (entries.length === 0) {
+    safeRmdir(opDir)
+    return true
+  }
+  for (const entry of entries) {
+    const token = entry.endsWith('.owner') ? entry.slice(0, -6) : ''
+    const entryPath = join(opDir, entry)
+    if (!ACCESS_TOKEN_PATTERN.test(token)) {
+      return false
+    }
+    const parsed = parseAccessOwnerFile(entryPath)
+    if (!parsed) {
+      continue
+    }
+    if (parsed.unverifiable || parsed.owner.token !== token || !isAccessOwnerStale(parsed.owner, entryPath)) {
+      return false
+    }
+    safeUnlink(entryPath)
+  }
+  safeRmdir(opDir)
+  return true
+}
+
+/**
+ * Cross-process operation mutex for apply.lock using an atomically published owner directory
+ * (`<token>.owner` with PID + host + boot/start identity). Never reclaims a live holder by age.
+ */
+export function withApplyLockOpMutex(lockPath, fn, { waitMs = APPLY_LOCK_MUTEX_WAIT_MS } = {}) {
   mkdirSync(dirname(lockPath), { recursive: true })
   const opDir = `${lockPath}.op`
-  const deadline = Date.now() + APPLY_LOCK_MUTEX_WAIT_MS
-  while (true) {
-    try {
-      mkdirSync(opDir, { mode: 0o700 })
-      break
-    } catch (error) {
-      if (error?.code !== 'EEXIST') {
-        throw error
-      }
+  const opToken = randomUUID()
+  const ownerFile = `${opToken}.owner`
+  const candidateDir = `${lockPath}.op-cand-${process.pid}-${opToken}`
+  const ownerPayload = JSON.stringify({
+    token: opToken,
+    pid: process.pid,
+    host: hostname(),
+    platform: process.platform,
+    pidNamespace: readLinuxPidNamespace(),
+    bootIdentity: readLinuxBootId(),
+    machineIdentity: readLinuxMachineId(),
+    processStartIdentity: getProcessStartIdentity(process.pid)
+  })
+
+  mkdirSync(candidateDir, { mode: 0o700 })
+  let claimed = false
+  try {
+    writeFileSync(join(candidateDir, ownerFile), ownerPayload, { flag: 'wx', mode: 0o600 })
+    const deadline = Date.now() + waitMs
+    while (true) {
       try {
-        if (Date.now() - statSync(opDir).mtimeMs > APPLY_LOCK_MUTEX_STALE_MS) {
-          rmSync(opDir, { recursive: true, force: true })
+        renameSync(candidateDir, opDir)
+        claimed = true
+        break
+      } catch (error) {
+        const isContention =
+          ['EEXIST', 'ENOTEMPTY'].includes(error?.code) ||
+          (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error?.code))
+        if (!isContention) {
+          throw error
+        }
+        if (reclaimStaleApplyLockOpDir(opDir)) {
           continue
         }
-      } catch {
-        continue
+        if (Date.now() >= deadline) {
+          const err = new Error(`已有离线创建任务正在操作锁文件（${lockPath}），请稍后重试。`)
+          err.code = 'APPLY_LOCK_ACTIVE'
+          throw err
+        }
+        Atomics.wait(SLEEP_INT32, 0, 0, 10)
       }
-      if (Date.now() >= deadline) {
-        const err = new Error(`已有离线创建任务正在操作锁文件（${lockPath}），请稍后重试。`)
-        err.code = 'APPLY_LOCK_ACTIVE'
-        throw err
-      }
-      Atomics.wait(SLEEP_INT32, 0, 0, 10)
+    }
+  } finally {
+    if (!claimed) {
+      safeUnlink(join(candidateDir, ownerFile))
+      safeRmdir(candidateDir)
     }
   }
+
+  const isActive = () => {
+    const parsed = parseAccessOwnerFile(join(opDir, ownerFile))
+    return Boolean(parsed && !parsed.unverifiable && parsed.owner.token === opToken)
+  }
+  const assertActive = () => {
+    if (!isActive()) {
+      const err = new Error(`apply.lock operation mutex ownership lost (${opDir})`)
+      err.code = 'APPLY_LOCK_MUTEX_LOST'
+      throw err
+    }
+  }
+
   try {
-    return fn()
+    return fn({ token: opToken, isActive, assertActive })
   } finally {
-    safeRmdir(opDir)
+    if (isActive()) {
+      safeUnlink(join(opDir, ownerFile))
+      safeRmdir(opDir)
+    }
   }
 }
 
@@ -1124,7 +1519,7 @@ function inspectApplyLock(lockPath) {
 }
 
 export function checkActiveApplyLock(lockPath = resolveApplyLockPath(), { cleanStale = false } = {}) {
-  const check = () => {
+  const check = (opLock = null) => {
     const status = inspectApplyLock(lockPath)
     if (status.state === 'active') {
       return {
@@ -1134,7 +1529,7 @@ export function checkActiveApplyLock(lockPath = resolveApplyLockPath(), { cleanS
         ...(status.unverifiable ? { unverifiable: true } : {})
       }
     }
-    if (status.state === 'stale' && cleanStale) {
+    if (status.state === 'stale' && cleanStale && (!opLock || opLock.isActive())) {
       safeUnlink(lockPath)
     }
     return null
@@ -1181,7 +1576,7 @@ export function acquireApplyLockAtomic(lockPath = resolveApplyLockPath(), initia
   }
 
   try {
-    return withApplyLockOpMutex(lockPath, () => {
+    return withApplyLockOpMutex(lockPath, (opLock) => {
       if (publishStaged()) {
         return { token, lockPath }
       }
@@ -1194,8 +1589,10 @@ export function acquireApplyLockAtomic(lockPath = resolveApplyLockPath(), initia
         throw err
       }
       if (status.state === 'stale') {
+        opLock.assertActive()
         safeUnlink(lockPath)
       }
+      opLock.assertActive()
       if (publishStaged()) {
         return { token, lockPath }
       }
@@ -1243,7 +1640,7 @@ export function updateApplyLockOwned(lockPath, expectedToken, patch) {
   if (!lockPath || !expectedToken || !existsSync(lockPath)) {
     return false
   }
-  return withApplyLockOpMutex(lockPath, () => {
+  return withApplyLockOpMutex(lockPath, (opLock) => {
     let current
     try {
       current = JSON.parse(readFileSync(lockPath, 'utf8'))
@@ -1261,6 +1658,10 @@ export function updateApplyLockOwned(lockPath, expectedToken, patch) {
     const tmpPath = `${lockPath}.upd-${process.pid}-${randomUUID()}`
     try {
       writeFileSync(tmpPath, JSON.stringify(next), { flag: 'wx', mode: 0o600 })
+      if (!opLock.isActive() || !verifyApplyLockOwned(lockPath, { token: expectedToken }).ok) {
+        safeUnlink(tmpPath)
+        return false
+      }
       renameSync(tmpPath, lockPath)
       return true
     } catch {
@@ -1274,9 +1675,9 @@ export function releaseApplyLockOwned(lockPath, { token = null, pid = null } = {
   if (!lockPath || !existsSync(lockPath)) {
     return false
   }
-  return withApplyLockOpMutex(lockPath, () => {
+  return withApplyLockOpMutex(lockPath, (opLock) => {
     const check = verifyApplyLockOwned(lockPath, { token, pid })
-    if (!check.ok) {
+    if (!check.ok || !opLock.isActive()) {
       return false
     }
     safeUnlink(lockPath)

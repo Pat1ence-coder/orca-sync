@@ -73,7 +73,7 @@ async function notify(orca, title, body) {
   }
 }
 
-async function buildOverview(orca) {
+async function buildOverview(orca, platform = process.platform) {
   const paths = resolveOrcaPaths()
   const config = await readPluginConfig(orca)
   const localBots = listLocalBots(paths)
@@ -89,7 +89,7 @@ async function buildOverview(orca) {
     }
   }
   const hasGitDir = existsSync(join(config.localRepoPath, '.git'))
-  const relaunch = resolveRelaunchTarget(process.execPath, process.env, process.platform)
+  const relaunch = resolveRelaunchTarget(process.execPath, process.env, platform)
 
   const inspected = inspectTemplatesFolder(
     config.localRepoPath,
@@ -135,7 +135,8 @@ async function buildOverview(orca) {
 }
 
 /** @type {import('orca/worker').Activate} */
-export default async function activate(orca) {
+export default async function activate(orca, runtimeOptions = {}) {
+  const platform = runtimeOptions?.platform ?? process.platform
   async function handleExportTemplate(input = {}) {
     const paths = resolveOrcaPaths()
     const config = await readPluginConfig(orca)
@@ -184,7 +185,7 @@ export default async function activate(orca) {
     }
   }
 
-  orca.panels.handle('sync.overview', async () => buildOverview(orca))
+  orca.panels.handle('sync.overview', async () => buildOverview(orca, platform))
 
   orca.panels.handle('sync.saveRepoConfig', async (input) => {
     await orca.settings.set('repoUrl', String(input?.repoUrl ?? '').trim())
@@ -192,7 +193,7 @@ export default async function activate(orca) {
     if (input?.localRepoPath !== undefined) {
       await orca.settings.set('localRepoPath', String(input.localRepoPath).trim())
     }
-    const overview = await buildOverview(orca)
+    const overview = await buildOverview(orca, platform)
     orca.panels.post('sync.status', { level: 'success', message: '仓库设置已保存，Git 命令已更新' })
     return overview
   })
@@ -250,14 +251,14 @@ export default async function activate(orca) {
         throw new Error(`目标目录 "${effectiveFolder}" 已存在，请勾选确认覆盖，或改用新的目标目录名。`)
       }
 
-      const relaunch = resolveRelaunchTarget(process.execPath, process.env, process.platform)
+      const relaunch = resolveRelaunchTarget(process.execPath, process.env, platform)
       const requestedAutoRestart = input?.autoRestart ?? config.autoRestartOnApply
       if (requestedAutoRestart && relaunch === null) {
         throw new Error('当前为无头 Runtime，不支持自动重启桌面客户端；请关闭自动重启，或在远端使用 orca-migrate Agent Skill。')
       }
       const autoRestart = Boolean(requestedAutoRestart && relaunch !== null)
 
-      const hostTarget = resolveOrcaHostTarget(paths.userDataPath, process.ppid)
+      const hostTarget = resolveOrcaHostTarget(paths.userDataPath, process.ppid, { platform })
       if (autoRestart && (!hostTarget.verified || !hostTarget.pid)) {
         throw new Error(
           `无法验证 Orca 桌面主进程身份（${hostTarget.reason ?? 'unknown'}），已拒绝自动发送退出信号；请关闭自动重启并手动退出 Orca。`
@@ -268,9 +269,10 @@ export default async function activate(orca) {
         orcaPid: hostTarget.verified ? hostTarget.pid : null,
         orcaPidSource: hostTarget.verified ? hostTarget.source : null,
         orcaIdentity: hostTarget.verified ? hostTarget.identity : null,
-        platform: process.platform,
+        platform,
         relaunch,
         initialDelayMs: 400,
+        waitForExit: true,
         waitTimeoutMs: autoRestart ? 60_000 : MANUAL_QUIT_TIMEOUT_MS,
         autoQuit: autoRestart,
         autoRelaunch: autoRestart,
@@ -327,7 +329,7 @@ export default async function activate(orca) {
   })
 
   orca.commands.register('scanTemplates', async () => {
-    const overview = await buildOverview(orca)
+    const overview = await buildOverview(orca, platform)
     const msg =
       overview.templates.length > 0
         ? `发现 ${overview.templates.length} 个本地 Bot 模板`
@@ -337,7 +339,7 @@ export default async function activate(orca) {
   })
 
   orca.commands.register('exportAllTemplates', async () => {
-    const overview = await buildOverview(orca)
+    const overview = await buildOverview(orca, platform)
     const results = []
     for (const bot of overview.localBots) {
       results.push(
